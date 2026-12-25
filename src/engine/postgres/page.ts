@@ -21,8 +21,9 @@ export function compareKeys(a: Key, b: Key): number {
 /** A value as it is written in SQL. */
 export const quote = (v: Value) => (typeof v === 'string' ? `'${v.replaceAll("'", "''")}'` : String(v));
 export const showKey = (key: Key) => key.map((v) => v ?? 'null').join(', ');
+/** With equal keys, a search for only the first columns comes before every full key. Then the row address decides. */
 export const compareEntries = (a: IndexEntry, b: IndexEntry) =>
-  compareKeys(a.key, b.key) || a.page - b.page || a.slot - b.slot;
+  compareKeys(a.key, b.key) || a.key.length - b.key.length || a.page - b.page || a.slot - b.slot;
 
 export interface EncodedField {
   name: string;

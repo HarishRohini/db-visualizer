@@ -184,6 +184,13 @@ describe('choosing a plan', () => {
   });
 });
 
+it('finds any key by reading one block on each level, as a real server does', () => {
+  const ids = Array.from({ length: 120 }, (_, i) => (i * 37) % 121);
+  const db = play(emptyDb(), CREATE, ...ids.map((i) => `insert into users values (${i}, 'n', 1)`));
+  const depth = (id: number) => run(db, `select * from users where id = ${id}`).steps.at(-1)!.looked.length;
+  expect(new Set(ids.map(depth)).size).toBe(1);
+});
+
 describe('explain', () => {
   const db = play(
     people,

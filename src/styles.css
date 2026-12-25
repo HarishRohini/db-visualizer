@@ -16,6 +16,9 @@
 .nosql {
   --field: light-dark(#ffe371, #2f290c);
 }
+.race {
+  --field: light-dark(#cdeaf6, #11293a);
+}
 .problems {
   --field: light-dark(#dcd2ff, #221b3a);
 }
@@ -1329,6 +1332,122 @@ h4.real {
   margin-top: 8px;
 }
 
+/* The race */
+.race {
+  display: grid;
+  gap: 16px;
+  max-width: 1300px;
+  margin: 0 auto;
+  padding: 28px 24px 60px;
+}
+.race-head {
+  display: grid;
+  gap: 12px;
+}
+.race-head h2 {
+  font-size: clamp(28px, 4vw, 40px);
+}
+.race fieldset {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.race legend {
+  margin-bottom: 6px;
+  font-weight: 600;
+  font-size: 15px;
+}
+.race label {
+  font-size: 14px;
+}
+.race .note {
+  margin: 0;
+}
+.race .primary {
+  min-width: 104px;
+}
+.race input[type='range'] {
+  width: 100%;
+  min-height: 30px;
+  accent-color: var(--ink);
+}
+.race-now {
+  min-height: 24px;
+}
+.race-now b {
+  margin-right: 6px;
+}
+.race-sides {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px;
+}
+.race-sides h4 {
+  margin: 12px 0 6px;
+}
+.cells {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-height: 24px;
+}
+.cells i {
+  width: 18px;
+  height: 22px;
+  background: var(--field);
+  border: 1.5px solid var(--line);
+}
+.cells i.none {
+  background: none;
+  border-style: dashed;
+}
+.cells i.read,
+.cells .read i {
+  background: var(--read);
+}
+.cells i.write,
+.cells .write i {
+  background: var(--write);
+}
+.legend {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 14px;
+}
+.legend i {
+  width: 14px;
+  height: 14px;
+  background: var(--read);
+}
+.legend .write {
+  margin-left: 12px;
+  background: var(--write);
+}
+.race-file {
+  display: inline-flex;
+  margin-right: 5px;
+}
+.race-file i + i {
+  border-left: 0;
+}
+.race-metrics {
+  grid-template-columns: repeat(auto-fit, minmax(min(420px, 100%), 1fr));
+  margin: 14px 0;
+}
+.race-metrics dl > div {
+  grid-template-columns: 92px minmax(0, 1fr);
+}
+.race .learned p + p {
+  margin-top: 6px;
+}
+.race details ul {
+  padding-left: 20px;
+}
+
 @media (max-width: 1080px) {
   .layout {
     grid-template-columns: minmax(0, 1fr);
@@ -1369,6 +1488,19 @@ h4.real {
   }
 }
 @media (max-width: 700px) {
+  .race {
+    padding: 20px 16px 40px;
+  }
+  .race-sides {
+    grid-template-columns: 1fr;
+  }
+  .site nav {
+    gap: 5px;
+  }
+  .site .button {
+    padding: 6px 10px;
+    font-size: 13px;
+  }
   .how div {
     grid-template-columns: 1fr;
   }

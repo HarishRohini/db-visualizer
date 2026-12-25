@@ -1,18 +1,21 @@
 import { useEffect, useState } from 'react';
 import { NoSqlPage } from './pages/nosql/NoSqlPage';
 import { isProblemHash, ProblemsPage } from './pages/problems/ProblemsPage';
+import { RacePage } from './pages/race/RacePage';
 import { PostgresPage } from './pages/postgres/PostgresPage';
 
-const PAGES = { postgres: 'PostgreSQL', nosql: 'NoSQL', problems: 'Problems' } as const;
+const PAGES = { postgres: 'PostgreSQL', nosql: 'NoSQL', problems: 'Problems', race: 'Race' } as const;
 type PageId = keyof typeof PAGES;
 
 const fromHash = (): PageId => {
   const id = location.hash.slice(1);
-  return isProblemHash(id) ? 'problems' : id === 'nosql' ? 'nosql' : 'postgres';
+  return isProblemHash(id) ? 'problems' : id === 'nosql' || id === 'race' ? id : 'postgres';
 };
 
 export function App() {
   const [page, setPage] = useState(fromHash);
+  const [raceOpened, setRaceOpened] = useState(page === 'race');
+  if (page === 'race' && !raceOpened) setRaceOpened(true);
   useEffect(() => {
     const onHash = () => setPage(fromHash());
     addEventListener('hashchange', onHash);
@@ -41,6 +44,7 @@ export function App() {
       <main hidden={page !== 'problems'}>
         <ProblemsPage active={page === 'problems'} />
       </main>
+      <main hidden={page !== 'race'}>{raceOpened && <RacePage active={page === 'race'} />}</main>
     </>
   );
 }

@@ -156,6 +156,9 @@ export interface PgStep extends StepBase<PgDb>, PgFocus {
   stats: PgStats;
   /** On the last step of a query: how it was run. */
   plan?: PlanLine[];
+  /** Every page looked at and every page written to a data file by this command so far, in order. */
+  looked: string[];
+  wrote: string[];
   buffers: string[];
 }
 export type PgRun = Run<PgDb, PgStep>;

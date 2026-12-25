@@ -80,6 +80,12 @@ const plural = (n: number, one: string, many = one + 's') => (n === 1 ? one : ma
 const pkIndex = (t: Table) => t.cols.findIndex((c) => c.pk);
 /** Sorts before every real entry with the same key. */
 const lowest = (key: Key): IndexEntry => ({ key, page: -1, slot: 0 });
+/**
+ * The key that separates two leaves. As in PostgreSQL, the row address is only kept when the keys are equal, so a
+ * search for the separator itself goes straight to the right.
+ */
+const separate = (left: IndexEntry, right: IndexEntry): IndexEntry =>
+  compareKeys(left.key, right.key) ? lowest(right.key) : { ...right };
 /** Which child to follow: the number of separators that are not greater than the target. */
 const childIndex = (n: IndexNode, e: IndexEntry) => n.keys.filter((k) => compareEntries(k, e) <= 0).length;
 
@@ -99,6 +105,7 @@ class Executor {
   private xid = 0;
   /** Every page looked at, in order, and what became of the rows. */
   private looked: string[] = [];
+  private wrote: string[] = [];
   private removed = 0;
   private heapFetches = 0;
 
@@ -185,6 +192,8 @@ class Executor {
       visited: [...this.visited],
       table: this.table,
       stats: { ...this.stats },
+      looked: [...this.looked],
+      wrote: [...this.wrote],
       buffers: [...new Set(this.buffers)],
       db: this.snapshots ? structuredClone(this.db) : this.db,
     });
@@ -236,6 +245,7 @@ class Executor {
     if (victim.dirty) {
       db.flushed = db.lsn; // the log always reaches the disk before the page does
       db.disk[victim.key] = true;
+      this.wrote.push(victim.key);
       this.stats.writes++;
     }
     this.buffers.push(`${victim.key} was pushed out${victim.dirty ? ' and written to disk first' : ''}`);
@@ -432,11 +442,11 @@ class Executor {
   /** Build a tree from the bottom up. */
   private build(ix: Index, entries: IndexEntry[]) {
     if (!entries.length) return;
-    let level: { block: number; first: IndexEntry }[] = [];
+    let level: { block: number; sign: IndexEntry }[] = [];
     for (let i = 0; i < entries.length; i += MAX_KEYS) {
       const keys = entries.slice(i, i + MAX_KEYS);
       const block = this.newNode(ix, { leaf: true, keys, children: [], next: 0 });
-      level.push({ block, first: keys[0] });
+      level.push({ block, sign: i ? separate(entries[i - 1], keys[0]) : keys[0] });
     }
     for (;;) {
       level.forEach((n, i) => (ix.nodes[n.block].next = level[i + 1]?.block ?? 0));
@@ -448,11 +458,11 @@ class Executor {
         const group = level.slice(i, i + take);
         const block = this.newNode(ix, {
           leaf: false,
-          keys: group.slice(1).map((n) => ({ ...n.first })),
+          keys: group.slice(1).map((n) => ({ ...n.sign })),
           children: group.map((n) => n.block),
           next: 0,
         });
-        above.push({ block, first: group[0].first });
+        above.push({ block, sign: group[0].sign });
         i += take;
       }
       level = above;
@@ -735,6 +745,7 @@ class Executor {
     for (const f of dirty) {
       f.dirty = false;
       db.disk[f.key] = true;
+      this.wrote.push(f.key);
       this.stats.writes++;
     }
     this.step(
@@ -1073,7 +1084,7 @@ class Executor {
       `A new leaf, block ${right}, takes the upper keys. ${ascending ? 'This was the rightmost leaf, so the left one stays full: keys arriving in ascending order pack tightly.' : 'The keys are divided about evenly.'} The two leaves are linked, but nothing above points at block ${right} yet.`,
       { index: ix.name, pages: [at(block), at(right)], key: entry.key, entry },
     );
-    return { block: right, separator: { ...ix.nodes[right].keys[0] } };
+    return { block: right, separator: separate(node.keys.at(-1)!, ix.nodes[right].keys[0]) };
   }
 
   /** Tell the level above about a new page, splitting upwards for as long as needed. */

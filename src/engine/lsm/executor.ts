@@ -1,4 +1,4 @@
-import type { QueryResult } from '../types';
+import type { QueryResult, RunOptions } from '../types';
 import { parseCommand, type Command } from './command';
 import {
   allFiles,
@@ -33,9 +33,9 @@ const count = (n: number, one: string, many = one + 's') => `${n} ${n === 1 ? on
 const RESULT_COLUMNS = ['_id', 'document'];
 
 /** Run one command. `base` is never changed: every step holds its own snapshot. */
-export function run(base: LsmDb, command: string): LsmRun {
+export function run(base: LsmDb, command: string, options: RunOptions = {}): LsmRun {
   try {
-    return new Executor(base, command).execute(parseCommand(command));
+    return new Executor(base, command, options.snapshots !== false).execute(parseCommand(command));
   } catch (e) {
     return { command, before: base, db: base, steps: [], result: null, error: (e as Error).message };
   }
@@ -50,6 +50,7 @@ class Executor {
   constructor(
     private base: LsmDb,
     private command: string,
+    private snapshots: boolean,
   ) {
     this.db = structuredClone(base);
   }
@@ -101,7 +102,7 @@ class Executor {
       ...focus,
       verdicts: structuredClone(this.verdicts),
       stats: { ...this.stats },
-      db: structuredClone(this.db),
+      db: this.snapshots ? structuredClone(this.db) : this.db,
     });
   }
 

@@ -262,3 +262,21 @@ test('a query plan lights up the pages it is about', async ({ page }) => {
   await page.locator('.pages .tuple').first().click();
   await expect(page.locator('.copy pre')).toContainText('heap_page_items');
 });
+
+test('Race: run a workload to the end and compare', async ({ page }) => {
+  await page.goto('/');
+  await page.getByRole('link', { name: 'Race', exact: true }).click();
+  await button(page, 'Find a user by key').click();
+  await page.getByLabel('Operations').selectOption('50');
+  await button(page, 'One step').click();
+  await expect(page.locator('.race-now')).toContainText('Operation 1 of 50');
+  await expect(page.locator('.cells .read').first()).toBeVisible();
+  await page.getByLabel('Speed').selectOption('16');
+  await page.getByTestId('race-play').click();
+  await expect(page.locator('.race-now')).toContainText('Finished', { timeout: 15000 });
+  await expect(page.getByTestId('race-result')).toContainText('Nothing was written');
+  await button(page, 'Change the same few users').click();
+  await expect(page.locator('.race-now')).toContainText('Ready');
+  await button(page, 'To the end').click();
+  await expect(page.getByTestId('race-result')).toContainText('to data files');
+});

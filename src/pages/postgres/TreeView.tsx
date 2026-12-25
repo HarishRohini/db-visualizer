@@ -83,6 +83,14 @@ export function TreeView({ index, before, step, rowFid, lit }: Props) {
     if (!step?.pages.includes(id(b))) return visited(b) ? 'seen' : '';
     return JSON.stringify(before?.nodes[b]) === JSON.stringify(index.nodes[b]) ? 'read' : 'write';
   };
+  /** Signposts are made from the first leaf entry with that key. */
+  const leafEntry = (k: IndexEntry) => {
+    for (const b of blocks)
+      if (index.nodes[b].leaf)
+        for (const e of index.nodes[b].keys)
+          if (!compareKeys(e.key, k.key) && (k.page < 0 || !compareEntries(e, k))) return e;
+    return k;
+  };
   const focus = blocks.find((b) => step?.pages.includes(id(b)));
 
   useLayoutEffect(() => {
@@ -163,7 +171,7 @@ export function TreeView({ index, before, step, rowFid, lit }: Props) {
                     className={`key ${tone}`}
                     style={{ left: i * keyW, width: keyW, height: KEY.h }}
                     data-fid={node.leaf ? entryFid(index.name, k) : signFid(index.name, k)}
-                    data-from={node.leaf ? rowFid(k) : entryFid(index.name, k)}
+                    data-from={node.leaf ? rowFid(k) : entryFid(index.name, leafEntry(k))}
                     data-entry={isEntry ? '' : undefined}
                   >
                     {showKey(k.key)}
