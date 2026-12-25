@@ -4,6 +4,7 @@ import {
   freeSpace,
   isVisible,
   liveRows,
+  MAX_KEYS,
   run,
   type PgDb,
   type PgStep,
@@ -14,13 +15,18 @@ import type { ActiveRun, Beat, Experiment, JourneyConfig } from '../../player/st
 
 const insert = (id: number, name: string, age: number) =>
   `INSERT INTO users VALUES (${id}, '${name}', ${age})`;
+const leaves = (db: PgDb) => Object.values(db.tables.users.nodes).filter((n) => n.leaf);
+const pageOf = (db: PgDb, id: number) =>
+  db.tables.users.heap.findIndex((p) => p.slots.some((s) => isVisible(db, s) && s.values[0] === id));
+const pagesOnDisk = (db: PgDb) => Object.keys(db.disk).length > 0;
+const logOnDisk = (db: PgDb) => db.wal.length > 0 && db.flushed === db.lsn;
 export const CREATE_USERS = 'CREATE TABLE users (id int PRIMARY KEY, name text, age int)';
 
 /**
  * The order of the rows is deliberate. They arrive unsorted, so the table and its index end up in different
  * orders. The fifth one splits the index and the sixth one needs a second page.
  */
-const beats: Beat[] = [
+export const beats: Beat<PgDb, PgStep>[] = [
   {
     id: 'create',
     chapter: 'Create',
@@ -65,10 +71,31 @@ const beats: Beat[] = [
   {
     id: 'split',
     chapter: 'Insert',
-    title: 'The fifth row splits the tree',
+    title: 'The index block is full',
     intro:
-      'Next is Noor with id 25. That key belongs between 20 and 30, but the index block is full. What will happen?',
+      'Next is Noor with id 25. That key belongs between 20 and 30, but the index block already holds four keys, and that is all it can hold.',
     action: 'Insert Noor',
+    question: {
+      text: 'Where will key 25 go?',
+      answers: [
+        {
+          text: 'The block grows to hold five keys',
+          right: ({ after }) => leaves(after).some((l) => l.keys.length > MAX_KEYS),
+          reason: 'Blocks have a fixed size, like every page. They cannot grow.',
+        },
+        {
+          text: 'The block splits into two',
+          right: ({ before, after }) => leaves(after).length > leaves(before).length,
+          reason: 'Each half has room again, and a new root above them says which one to use.',
+        },
+        {
+          text: 'It goes last, out of order',
+          right: ({ after }) =>
+            leaves(after).some((l) => l.keys.some((k, i) => i > 0 && k.key < l.keys[i - 1].key)),
+          reason: 'The index is only quick to search because its keys are always in order.',
+        },
+      ],
+    },
     commands: [insert(25, 'Noor', 29)],
     brief: true,
     learned: 'a B-tree grows from the top, so every key stays equally far from the root.',
@@ -76,9 +103,29 @@ const beats: Beat[] = [
   {
     id: 'new-page',
     chapter: 'Insert',
-    title: 'The sixth row needs a new page',
+    title: 'The table page is full',
     intro: 'Now the table page is full as well: five rows, and no room for a sixth. Insert Ken.',
     action: 'Insert Ken',
+    question: {
+      text: 'Which page will Ken’s row go to?',
+      answers: [
+        {
+          text: 'Page 0, after moving another row out',
+          right: ({ before, after }) => pageOf(after, 50) === 0 && pageOf(before, 30) !== pageOf(after, 30),
+          reason: 'Moving a row would change its address, and every index entry for it would be wrong.',
+        },
+        {
+          text: 'Page 0, by making the page bigger',
+          right: ({ after }) => pageOf(after, 50) === 0 && pageOf(after, 30) === 0,
+          reason: 'Pages have a fixed size, so that page 7 can be found without reading pages 0 to 6.',
+        },
+        {
+          text: 'A new page, page 1',
+          right: ({ before, after }) => pageOf(after, 50) === before.tables.users.heap.length,
+          reason: 'The file grows by one page, and the new row is the first one in it.',
+        },
+      ],
+    },
     commands: [insert(50, 'Ken', 33)],
     brief: true,
     learned: 'the table and its index grow separately, at different moments.',
@@ -88,8 +135,30 @@ const beats: Beat[] = [
     chapter: 'Insert',
     title: 'Where is the data right now?',
     intro:
-      'So far every page was only changed in memory. What did reach the disk is the log: each insert sent its log record there when it committed. A checkpoint writes the pages too.',
+      'All six rows are committed, so none of them may be lost if the power goes out now. Yet not everything has been written to disk. A checkpoint will take care of the rest.',
     action: 'Run a checkpoint',
+    question: {
+      text: 'What is on disk before the checkpoint?',
+      instant: true,
+      answers: [
+        {
+          text: 'Only the table and index pages',
+          right: ({ before }) => pagesOnDisk(before) && !logOnDisk(before),
+          reason: 'Writing them at every commit would mean many small writes all over the disk.',
+        },
+        {
+          text: 'Only the log',
+          right: ({ before }) => !pagesOnDisk(before) && logOnDisk(before),
+          reason:
+            'Each commit adds to the end of the log. After a crash, that is enough to make the pages again.',
+        },
+        {
+          text: 'Both',
+          right: ({ before }) => pagesOnDisk(before) && logOnDisk(before),
+          reason: 'A commit waits for the log only. The changed pages are still in memory.',
+        },
+      ],
+    },
     commands: ['CHECKPOINT'],
     learned:
       'commit makes the log safe, not the pages. Adding to one log is much quicker than writing pages all over the disk.',

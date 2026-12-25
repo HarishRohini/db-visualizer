@@ -4,8 +4,11 @@ const next = (page: Page) => page.getByTestId('next').filter({ visible: true });
 const heading = (page: Page) => page.locator('.guide h2').filter({ visible: true });
 const button = (page: Page, name: string): Locator => page.getByRole('button', { name, exact: true });
 
+const skip = (page: Page) => page.getByTestId('skip').filter({ visible: true });
+
 async function continueTo(page: Page, title: string) {
-  for (let i = 0; i < 60 && (await heading(page).innerText()) !== title; i++) await next(page).click();
+  for (let i = 0; i < 60 && (await heading(page).innerText()) !== title; i++)
+    await ((await skip(page).count()) ? skip(page) : next(page)).click();
   await expect(heading(page)).toHaveText(title);
 }
 async function finish(page: Page) {
@@ -145,4 +148,69 @@ test('the summary is in view after clicking through quickly', async ({ page }) =
   await finish(page);
   await expect(heading(page)).toHaveText('Put them together, newest wins');
   await expect(heading(page)).toBeInViewport();
+});
+
+test('a guess has to be made or skipped, and is explained afterwards', async ({ page }) => {
+  await page.goto('/');
+  await continueTo(page, 'The index block is full');
+  await expect(next(page)).toBeDisabled();
+  await page.keyboard.press('ArrowRight');
+  await expect(heading(page)).toHaveText('The index block is full');
+  await button(page, 'The block grows to hold five keys').click();
+  await continueTo(page, 'Grow a new root');
+  await expect(page.locator('.verdict-box')).toContainText('Not this time');
+  await expect(page.locator('.verdict-box')).toContainText('The answer: “The block splits into two”');
+
+  await continueTo(page, 'Where is the data right now?');
+  await expect(page.getByText('Make your guess first.')).toHaveCount(2);
+  await button(page, 'Only the log').click();
+  await expect(page.locator('.verdict-box')).toContainText('You guessed it');
+  await expect(page.getByText('Make your guess first.')).toHaveCount(0);
+});
+
+test('Problem: a table that only gets slower', async ({ page }) => {
+  await page.goto('/');
+  await page.getByRole('link', { name: 'Problems', exact: true }).click();
+  await page.getByRole('link', { name: /Investigate: .*gets slower every week/ }).click();
+  await expect(heading(page)).toHaveText('Day one: ten users');
+  await continueTo(page, 'Four nights later');
+  await expect(page.locator('.question legend').filter({ visible: true })).toBeInViewport();
+  await button(page, 'Still 2, for the same ten rows').click();
+  await next(page).click();
+  await expect(heading(page)).toHaveText('10 pages for ten rows');
+  await expect(page.locator('.pages .page')).toHaveCount(10);
+  await expect(heading(page)).toBeInViewport();
+  await continueTo(page, '2 pages after four nights');
+  await continueTo(page, 'Same work, very different tables');
+  await expect(page.locator('.metrics dd').filter({ visible: true })).toHaveText([
+    '10',
+    '10',
+    '2',
+    '40',
+    '0',
+    '0',
+  ]);
+  await next(page).click();
+  await button(page, 'By name').click();
+  await finish(page);
+  await expect(page.locator('.result td').first()).toBeVisible();
+});
+
+test('Problem: random ids, using only the keyboard', async ({ page }) => {
+  await page.goto('/#random-ids');
+  await expect(heading(page)).toHaveText('Before the switch');
+  for (let i = 0; i < 80 && !(await skip(page).count()); i++) await page.keyboard.press('ArrowRight');
+  await expect(heading(page)).toHaveText('All 60 inserts, both ways');
+  await expect(page.locator('.metrics')).toHaveCount(0);
+  await button(page, 'Pages read from disk').focus();
+  await page.keyboard.press('Enter');
+  await expect(page.locator('.verdict-box')).toContainText('You guessed it');
+  await expect(page.locator('.metrics')).toBeVisible();
+  await page.keyboard.press('ArrowRight');
+  await expect(heading(page)).toHaveText('Ids that grow over time');
+
+  await page.getByRole('link', { name: 'All problems' }).click();
+  await expect(page.getByRole('link', { name: /^Investigate/ })).toHaveCount(2);
+  await page.goBack();
+  await expect(heading(page)).toHaveText('Ids that grow over time');
 });

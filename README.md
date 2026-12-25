@@ -3,13 +3,16 @@
 See what happens inside a database when you create a table, insert, look up, update and delete, one step at a
 time. For developers who know SQL but have never looked underneath.
 
-There are two pages, each with its own small simulated storage engine:
+There are two databases, each with its own small simulated storage engine:
 
 - **PostgreSQL**: catalog, table pages, B-tree index, row versions, memory, log, checkpoint and vacuum.
 - **NoSQL**: JSON documents in an LSM-tree, the design behind Cassandra and RocksDB. Log, sorted memory,
   files, Bloom filters and merging.
 
-Each page starts empty, builds up a small data set in guided chapters, and then lets you run your own commands
+A third page, **Problems**, starts from things developers notice at work: a table that keeps getting slower to read,
+and inserts that slowed down after a switch to random ids. You guess, look inside, fix it and compare the numbers.
+
+The two database pages each start empty, build up a small data set in guided chapters, and then let you run your own commands
 on it. Everything runs in the browser. There is no server and no real database.
 
 ## Run it
@@ -35,6 +38,7 @@ src/engine/lsm        Commands, memory, files, Bloom filters, merging
 src/player            Chapters, step controls, flying elements (shared by both pages)
 src/pages/postgres    Chapters, experiments and pictures for PostgreSQL
 src/pages/nosql       The same for NoSQL
+src/pages/problems    Problems, and the measurements behind them
 e2e                   Browser tests
 ```
 
@@ -46,7 +50,8 @@ The pictures are drawn from the current snapshot alone. Movement comes from `use
 `data-fid` is remembered, and flies to its new place when it moves. `data-from` says where a new element came
 from.
 
-Chapters are data. To add one, add a beat to `journey.ts` in the page's folder.
+Chapters are data. To add one, add a beat to `journey.ts` in the page's folder, or a problem to `problems.ts`. The right
+answer to a question is a check on what the engine did, so it cannot go out of date.
 
 ## What is simplified
 

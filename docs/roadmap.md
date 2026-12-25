@@ -1,6 +1,6 @@
 # Roadmap: from "how it works" to "why my query is slow"
 
-**Status:** proposed. Nothing in here has been built yet.
+**Status:** milestone 1 is built. Milestone 2 is next.
 
 The app shows how a database stores and finds data. It does not yet show why a developer should care. This plan
 adds that, starting with problems people meet at work.
@@ -249,11 +249,6 @@ invites people to trust the details.
 - **Accounts, scores and badges.** They need a server and do not explain anything.
 - **Joins and query optimisation.** A large subject of its own. Worth another look after milestone 3.
 
-## First step
+## Next step
 
-Milestone 1, in this order:
-
-1. Questions in `state.ts` and `Journey.tsx`, with the six predictions in the existing chapters.
-2. Move the PostgreSQL scene out of its page.
-3. The Problems page, with Problem A.
-4. Problem B and the comparison.
+Milestone 2, starting with the commit that moves the primary key into `Table.indexes` without changing any behaviour.

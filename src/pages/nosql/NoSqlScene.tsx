@@ -66,7 +66,7 @@ const Probe = ({ label }: { label: string }) => (
   </span>
 );
 
-export function NoSqlScene({ step, db, before, beat }: SceneProps<LsmDb, LsmStep>) {
+export function NoSqlScene({ step, db, before, beat, guessing }: SceneProps<LsmDb, LsmStep>) {
   const [internals, setInternals] = useState(false);
   const now = current(db);
   const isOld = (e: Entry) => (now.get(e.key)?.seq ?? 0) > e.seq;
@@ -103,7 +103,7 @@ export function NoSqlScene({ step, db, before, beat }: SceneProps<LsmDb, LsmStep
       <div className="stores">
         <Zone
           title="Memory"
-          note={`Sorted by key. Room for ${MEMORY_LIMIT}.`}
+          note={`${guessing ? '' : 'Sorted by key. '}Room for ${MEMORY_LIMIT}.`}
           filled
           active={active('Memory', wroteMemory)}
           extra={
@@ -154,7 +154,7 @@ export function NoSqlScene({ step, db, before, beat }: SceneProps<LsmDb, LsmStep
       {showFiles && (
         <Zone
           title="Files on disk"
-          note="Sorted by key. Once written, a file never changes."
+          note={guessing ? undefined : 'Sorted by key. Once written, a file never changes.'}
           className="files-zone"
           active={active('Files', wroteFiles)}
           extra={

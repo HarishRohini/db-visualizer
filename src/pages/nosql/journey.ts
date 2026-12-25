@@ -14,7 +14,11 @@ export type Documents = Record<SampleId, string>;
 const oneLine = (json: string) => JSON.stringify(JSON.parse(json));
 const insert = (json: string) => `insert ${oneLine(json)}`;
 
-function beats(docs: Documents): Beat[] {
+const memoryKeys = (db: LsmDb) => db.memory.map((e) => e.key.slice(-2)).join(' ');
+const fileOne = (db: LsmDb) => allFiles(db).find((f) => f.id === 1);
+const blocksRead = (steps: LsmStep[]) => steps.at(-1)?.stats.blocksRead;
+
+function beats(docs: Documents): Beat<LsmDb, LsmStep>[] {
   return [
     {
       id: 'empty',
@@ -55,10 +59,30 @@ function beats(docs: Documents): Beat[] {
     {
       id: 'two-orders',
       chapter: 'Insert',
-      title: 'Same documents, different order',
+      title: 'Two more documents',
       intro:
         'Ada (user:01) and Edgar (user:04) come next. Compare where they land in memory with where they land in the log.',
       action: 'Insert Ada and Edgar',
+      question: {
+        text: 'In which order will memory hold them?',
+        answers: [
+          {
+            text: '03, 01, 04: as they arrived',
+            right: ({ after }) => memoryKeys(after) === '03 01 04',
+            reason: 'That is the order in the log. Memory has a different job.',
+          },
+          {
+            text: '01, 03, 04: by _id',
+            right: ({ after }) => memoryKeys(after) === '01 03 04',
+            reason: 'Sorted keys are quick to search, and can be written to a sorted file as they are.',
+          },
+          {
+            text: '04, 01, 03: newest first',
+            right: ({ after }) => memoryKeys(after) === '04 01 03',
+            reason: 'Finding a key would then mean checking every document.',
+          },
+        ],
+      },
       commands: [insert(docs['user:01']), insert(docs['user:04'])],
       brief: true,
       learned:
@@ -79,10 +103,31 @@ function beats(docs: Documents): Beat[] {
     {
       id: 'change',
       chapter: 'Insert',
-      title: 'Change and delete without touching the file',
+      title: 'Change and delete',
       intro:
-        'If files never change, how do you update Ada or delete Edgar? By writing something newer. Insert Noor, give Ada an age, delete Edgar, then insert Ken.',
+        'Ada and Edgar are in file 1 on disk. What if they change? Insert Noor, give Ada an age, delete Edgar, then insert Ken.',
       action: 'Make the changes',
+      question: {
+        text: 'Edgar is in file 1. How is he deleted?',
+        answers: [
+          {
+            text: 'He is removed from file 1',
+            right: ({ after }) => fileOne(after)?.entries.length === 3,
+            reason: 'Files are never edited, so other reads can use them without waiting.',
+          },
+          {
+            text: 'File 1 is written again without him',
+            right: ({ after }) => !fileOne(after),
+            reason: 'Writing a whole file for every delete would be far too slow.',
+          },
+          {
+            text: 'A marker is written that says he is gone',
+            right: ({ after }) =>
+              fileOne(after)?.entries.length === 4 && !!current(after).get('user:04')?.deleted,
+            reason: 'The marker is newer, so searches find it first and stop there.',
+          },
+        ],
+      },
       commands: [
         'insert {"_id":"user:07","name":"Noor","city":"Oslo"}',
         insert(JSON.stringify({ ...JSON.parse(docs['user:01']), age: 37 })),
@@ -100,6 +145,26 @@ function beats(docs: Documents): Beat[] {
       intro:
         'Where is Linus? He could be in memory or in either file. The search goes from newest to oldest and stops at the first match.',
       action: 'Find Linus',
+      question: {
+        text: 'How many files have to be opened?',
+        answers: [
+          {
+            text: 'Both',
+            right: ({ steps }) => blocksRead(steps) === 2,
+            reason: 'One of them could be ruled out without opening it.',
+          },
+          {
+            text: 'Only one',
+            right: ({ steps }) => blocksRead(steps) === 1,
+            reason: 'The Bloom filter of file 2 proved that he is not in there, so only file 1 was opened.',
+          },
+          {
+            text: 'None, he is in memory',
+            right: ({ steps }) => blocksRead(steps) === 0,
+            reason: 'Memory was emptied when it became a file.',
+          },
+        ],
+      },
       commands: ['find user:02'],
       learned:
         'cheap writes leave more places to look. Filters and key ranges let a search skip most of them.',

@@ -32,17 +32,21 @@ export function Storage({
   before,
   step,
   detail,
+  guessing = false,
 }: {
   db: PgDb;
   before: PgDb;
   step: PgStep | null;
   detail: boolean;
+  /** Hide what is on disk while the learner is guessing. */
+  guessing?: boolean;
 }) {
   const keys = Object.values(db.tables).flatMap((t) => [
     ...t.heap.map((_, p) => heapKey(t.name, p)),
     ...(t.hasIndex ? [0, ...Object.keys(t.nodes).map(Number)].map((b) => indexKey(t.name, b)) : []),
   ]);
   const written = (key: string) => step?.kind === 'checkpoint-write' && step.pages.includes(key);
+  const covered = <p className="blank">Make your guess first.</p>;
   return (
     <div className="storage">
       <Zone title="Memory" note={`Pages are read and changed here. There is room for ${FRAMES}.`}>
@@ -68,53 +72,65 @@ export function Storage({
       </Zone>
       <Zone
         title="Data files on disk"
-        note="Changed pages arrive here later, not at commit."
+        note={guessing ? undefined : 'Changed pages arrive here later, not at commit.'}
         active={step?.zone === 'Disk' ? 'write' : null}
       >
-        <div className="tiles">
-          {keys.map((k) => {
-            const stale = db.frames.some((f) => f?.key === k && f.dirty);
-            const there = db.disk[k];
-            return (
-              <div
-                key={k}
-                className={`tile ${there ? (stale ? 'stale' : '') : 'none'} ${written(k) ? 'write' : ''}`}
-                data-fid={there && !stale ? `disk:${k}` : undefined}
-                data-from={`mem:${k}`}
-              >
-                <b>{pageName(k)}</b>
-                {there ? (stale ? 'out of date' : 'up to date') : 'not written yet'}
-              </div>
-            );
-          })}
-          {!keys.length && <p className="blank">No pages yet.</p>}
-        </div>
+        {guessing ? (
+          covered
+        ) : (
+          <div className="tiles">
+            {keys.map((k) => {
+              const stale = db.frames.some((f) => f?.key === k && f.dirty);
+              const there = db.disk[k];
+              return (
+                <div
+                  key={k}
+                  className={`tile ${there ? (stale ? 'stale' : '') : 'none'} ${written(k) ? 'write' : ''}`}
+                  data-fid={there && !stale ? `disk:${k}` : undefined}
+                  data-from={`mem:${k}`}
+                >
+                  <b>{pageName(k)}</b>
+                  {there ? (stale ? 'out of date' : 'up to date') : 'not written yet'}
+                </div>
+              );
+            })}
+            {!keys.length && <p className="blank">No pages yet.</p>}
+          </div>
+        )}
       </Zone>
       <Zone
         title="Log on disk"
         still
         note={
-          db.lsn === db.flushed
-            ? 'Newest first. Everything in it is safe.'
-            : 'Newest first. The latest records reach the disk at commit.'
+          guessing
+            ? undefined
+            : db.lsn === db.flushed
+              ? 'Newest first. Everything in it is safe.'
+              : 'Newest first. The latest records reach the disk at commit.'
         }
         active={step?.zone === 'Log' ? 'write' : null}
       >
-        <table>
-          <tbody>
-            {db.wal
-              .slice(-7)
-              .reverse()
-              .map((r) => (
-                <tr key={r.lsn} className={r.lsn >= before.lsn ? 'fresh' : ''}>
-                  {detail && <td>{formatLsn(r.lsn)}</td>}
-                  <td>{detail ? r.op : (OPS[r.op] ?? r.op)}</td>
-                  <td>{r.info}</td>
-                </tr>
-              ))}
-          </tbody>
-        </table>
-        {!db.wal.length && <p className="blank">Empty.</p>}
+        {guessing ? (
+          covered
+        ) : (
+          <>
+            <table>
+              <tbody>
+                {db.wal
+                  .slice(-7)
+                  .reverse()
+                  .map((r) => (
+                    <tr key={r.lsn} className={r.lsn >= before.lsn ? 'fresh' : ''}>
+                      {detail && <td>{formatLsn(r.lsn)}</td>}
+                      <td>{detail ? r.op : (OPS[r.op] ?? r.op)}</td>
+                      <td>{r.info}</td>
+                    </tr>
+                  ))}
+              </tbody>
+            </table>
+            {!db.wal.length && <p className="blank">Empty.</p>}
+          </>
+        )}
       </Zone>
     </div>
   );

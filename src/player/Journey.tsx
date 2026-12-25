@@ -1,15 +1,18 @@
-import { useEffect, useMemo, useReducer, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useId, useMemo, useReducer, useRef, useState, type ReactNode } from 'react';
 import type { StepBase } from '../engine/types';
 import { Explained } from './Explained';
 import {
   createReducer,
   initialState,
   isLastStep,
+  isWaiting,
+  outcomeOf,
   type ActiveRun,
   type Beat,
   type Experiment,
   type JourneyConfig,
 } from './state';
+import { QuestionBox, Verdict } from './Question';
 import { useFlights } from './useFlights';
 
 export interface SceneProps<Db, Step> {
@@ -19,7 +22,9 @@ export interface SceneProps<Db, Step> {
   /** The database one step earlier, for telling reads from writes. */
   before: Db;
   /** The guided screen, or null in the playground. */
-  beat: Beat | null;
+  beat: Beat<Db, Step> | null;
+  /** A question is open, so the picture must not give the answer away. */
+  guessing: boolean;
 }
 
 interface Props<Db, Step extends StepBase<Db>> {
@@ -47,10 +52,12 @@ export function Journey<Db, Step extends StepBase<Db>>(props: Props<Db, Step>) {
   const [state, dispatch] = useReducer(reducer, config, initialState);
   const [playing, setPlaying] = useState(false);
   const [speed, setSpeed] = useState(1);
+  const id = useId();
   const [text, setText] = useState('');
   const scene = useRef<HTMLDivElement>(null);
   const layer = useRef<HTMLDivElement>(null);
   const guide = useRef<HTMLDivElement>(null);
+  const layout = useRef<HTMLDivElement>(null);
 
   const { run, at, mode } = state;
   const step = run?.steps[at] ?? null;
@@ -58,7 +65,15 @@ export function Journey<Db, Step extends StepBase<Db>>(props: Props<Db, Step>) {
   const beat = mode === 'guided' ? beats[state.beat] : null;
   const before = !run ? state.db : at > 0 ? run.steps[at - 1].db : run.before;
   const chapters = [...new Set(beats.map((b) => b.chapter))];
-  const finished = beat ? last && (!!run || !beat.commands) : last && !!run;
+  const guessing = isWaiting(state, beats);
+  const finished = beat ? last && (!!run || !beat.commands) && !guessing : last && !!run;
+  const question = beat?.question;
+  const { answer } = state;
+  const verdict = question && answer !== null && (question.instant ? !run : finished) ? answer : null;
+  const outcome = outcomeOf(state);
+  const learned = finished && beat?.learned;
+  const textFirst = mode === 'explore' || !!question || !!beat?.fold;
+  const moved = state.past.length > 0;
 
   useFlights(scene, layer, state, speed);
 
@@ -89,9 +104,16 @@ export function Journey<Db, Step extends StepBase<Db>>(props: Props<Db, Step>) {
 
   // Keep the action in view.
   useEffect(() => {
-    if (!active || !run) return;
-    // On a phone the summary is far from the picture, so go to it once a command has finished.
-    const summaryFirst = mode === 'explore' && finished && innerWidth <= 700;
+    if (!active || !moved) return;
+    const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (!run) {
+      // A new screen starts at its top, where the text and the question are.
+      const { top } = layout.current!.getBoundingClientRect();
+      if (top < 0) scrollTo({ top: scrollY + top, behavior: 'instant' });
+      return;
+    }
+    // On a phone the text is far from the picture. Go to it when it has something to sum up.
+    const summaryFirst = finished && textFirst && innerWidth <= 700;
     const target = summaryFirst
       ? guide.current
       : (scene.current?.querySelector('[data-focus="item"]') ?? scene.current?.querySelector('[data-focus]'));
@@ -103,10 +125,9 @@ export function Journey<Db, Step extends StepBase<Db>>(props: Props<Db, Step>) {
     const bottom = innerHeight - 20;
     const by =
       box.top < top ? box.top - top : box.bottom > bottom ? Math.min(box.bottom - bottom, box.top - top) : 0;
-    const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
     // Always set a target, even the current one: a scroll that is still on its way has to stop.
     scrollTo({ top: scrollY + by, behavior: calm || Math.abs(by) <= 4 ? 'instant' : 'smooth' });
-  }, [active, run, at, mode, finished]);
+  }, [active, moved, run, at, mode, state.beat, finished, textFirst]);
 
   const act = (action: Parameters<typeof dispatch>[0]) => {
     setPlaying(false);
@@ -179,7 +200,7 @@ export function Journey<Db, Step extends StepBase<Db>>(props: Props<Db, Step>) {
         )}
       </nav>
 
-      <div className="layout">
+      <div className="layout" ref={layout}>
         <div className="side">
           <div className={`panel ${mode}`}>
             {mode === 'explore' && (
@@ -190,9 +211,9 @@ export function Journey<Db, Step extends StepBase<Db>>(props: Props<Db, Step>) {
                     submit(text);
                   }}
                 >
-                  <label htmlFor={`command-${props.theme}`}>{props.inputLabel}</label>
+                  <label htmlFor={`command-${id}`}>{props.inputLabel}</label>
                   <textarea
-                    id={`command-${props.theme}`}
+                    id={`command-${id}`}
                     rows={3}
                     value={text}
                     placeholder={props.placeholder}
@@ -234,9 +255,19 @@ export function Journey<Db, Step extends StepBase<Db>>(props: Props<Db, Step>) {
                 <Explained text={step?.text ?? beat?.intro ?? props.exploreIntro} terms={terms} />
               </div>
               {step && why[step.kind] && !finished && <p className="why">{why[step.kind]}</p>}
-              {beat?.learned && finished && (
+              {question && !run && (verdict === null || !question.instant) && (
+                <QuestionBox
+                  question={question}
+                  answer={answer}
+                  onAnswer={(i) => act({ type: 'answer', answer: i })}
+                />
+              )}
+              {question && verdict !== null && (
+                <Verdict question={question} answer={verdict} outcome={outcome} />
+              )}
+              {learned && (
                 <p className="learned">
-                  <b>Remember</b> {sentence(beat.learned)}
+                  <b>Remember</b> {sentence(typeof learned === 'string' ? learned : learned(outcome))}
                 </p>
               )}
               {summary && (
@@ -265,8 +296,18 @@ export function Journey<Db, Step extends StepBase<Db>>(props: Props<Db, Step>) {
                   Back
                 </button>
                 {(beat || !last) && (
-                  <button className="primary" data-testid="next" onClick={() => act({ type: 'next' })}>
+                  <button
+                    className="primary"
+                    data-testid="next"
+                    disabled={guessing}
+                    onClick={() => act({ type: 'next' })}
+                  >
                     {nextLabel}
+                  </button>
+                )}
+                {guessing && (
+                  <button data-testid="skip" onClick={() => act({ type: 'skip' })}>
+                    Skip
                   </button>
                 )}
                 {!last && (
@@ -317,7 +358,7 @@ export function Journey<Db, Step extends StepBase<Db>>(props: Props<Db, Step>) {
         </div>
 
         <div className="scene" ref={scene}>
-          {props.scene({ step, db: step?.db ?? state.db, before, beat })}
+          {props.scene({ step, db: step?.db ?? state.db, before, beat, guessing })}
           <div className="flights" ref={layer} aria-hidden="true" />
         </div>
       </div>

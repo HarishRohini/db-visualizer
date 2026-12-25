@@ -16,6 +16,9 @@
 .nosql {
   --field: light-dark(#ffe371, #2f290c);
 }
+.problems {
+  --field: light-dark(#dcd2ff, #221b3a);
+}
 *,
 *::before,
 *::after {
@@ -1126,6 +1129,143 @@ th {
   font-size: 17px;
 }
 
+/* Questions */
+.question {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  display: grid;
+  gap: 7px;
+}
+.question legend {
+  padding: 0;
+  margin-bottom: 7px;
+  font: 700 17px/1.25 var(--display);
+}
+.question button {
+  justify-content: flex-start;
+  text-align: left;
+}
+.verdict-box {
+  display: grid;
+  gap: 4px;
+  padding: 11px 14px;
+  border: 1.5px solid var(--line);
+  font-size: 15px;
+}
+.verdict-box b {
+  font-family: var(--display);
+}
+.controls button {
+  white-space: nowrap;
+}
+
+/* Problems */
+.problem-list {
+  background: var(--field);
+  min-height: calc(100vh - 70px);
+  padding: 44px 24px 60px;
+}
+.problem-list > * {
+  max-width: 1100px;
+  margin-inline: auto;
+}
+.problem-list h2 {
+  font-size: clamp(30px, 5vw, 46px);
+  line-height: 1.05;
+}
+.problem-list > p {
+  margin-block: 12px 28px;
+  font-size: 17px;
+}
+.problem-list ul {
+  list-style: none;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr));
+  gap: 20px;
+}
+.problem-list li {
+  display: grid;
+  gap: 12px;
+  align-content: space-between;
+  padding: 24px;
+  background: var(--bg);
+  border: 1.5px solid var(--line);
+}
+.problem-list h3 {
+  margin-bottom: 8px;
+  font-size: 24px;
+}
+.problem-list .button {
+  justify-self: start;
+}
+.crumb {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 16px;
+  padding: 11px 24px;
+  border-bottom: 1.5px solid var(--line);
+  font-weight: 600;
+}
+.crumb a {
+  color: inherit;
+  font-size: 15px;
+  font-weight: 500;
+}
+.compare {
+  display: grid;
+  gap: 16px;
+}
+.metrics {
+  display: grid;
+  gap: 26px;
+  margin-top: 8px;
+}
+.metrics h4 {
+  font-size: 17px;
+  margin-bottom: 8px;
+}
+.metrics dl {
+  margin: 0;
+  display: grid;
+  gap: 8px;
+}
+.metrics dl > div {
+  display: grid;
+  grid-template-columns: minmax(110px, 200px) minmax(0, 1fr);
+  gap: 14px;
+  align-items: center;
+}
+.metrics dt {
+  font-size: 14px;
+  line-height: 1.3;
+}
+.metrics dd {
+  margin: 0;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-weight: 700;
+}
+.metrics .bar {
+  flex: 0 1 auto;
+  height: 20px;
+  border-radius: 0 4px 4px 0;
+  background: var(--ink);
+}
+.compare pre {
+  overflow-x: auto;
+  margin: 10px 0;
+  padding: 12px;
+  border: 1px solid var(--line);
+  font: 14px/1.5 var(--mono);
+}
+.compare .zone p + p {
+  margin-top: 8px;
+}
+
 @media (max-width: 1080px) {
   .layout {
     grid-template-columns: minmax(0, 1fr);
@@ -1166,6 +1306,14 @@ th {
   }
 }
 @media (max-width: 700px) {
+  .metrics dl > div {
+    grid-template-columns: 92px minmax(0, 1fr);
+  }
+  .crumb,
+  .problem-list {
+    padding-left: 16px;
+    padding-right: 16px;
+  }
   .site,
   .chapters,
   .guide,
