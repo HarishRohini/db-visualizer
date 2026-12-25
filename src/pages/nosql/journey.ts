@@ -1,5 +1,5 @@
 import { allFiles, current, emptyDb, run, type LsmDb, type LsmStep } from '../../engine/lsm';
-import type { ActiveRun, Beat, Experiment, JourneyConfig } from '../../player/journey';
+import type { ActiveRun, Beat, Experiment, JourneyConfig } from '../../player/state';
 
 /** The sample documents, by _id. They have different fields on purpose. */
 export const SAMPLES = {

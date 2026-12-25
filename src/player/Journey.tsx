@@ -9,7 +9,7 @@ import {
   type Beat,
   type Experiment,
   type JourneyConfig,
-} from './journey';
+} from './state';
 import { useFlights } from './useFlights';
 
 export interface SceneProps<Db, Step> {

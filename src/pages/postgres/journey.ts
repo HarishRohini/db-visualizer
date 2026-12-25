@@ -10,7 +10,7 @@ import {
   type Table,
   type Tuple,
 } from '../../engine/postgres';
-import type { ActiveRun, Beat, Experiment, JourneyConfig } from '../../player/journey';
+import type { ActiveRun, Beat, Experiment, JourneyConfig } from '../../player/state';
 
 const insert = (id: number, name: string, age: number) =>
   `INSERT INTO users VALUES (${id}, '${name}', ${age})`;
