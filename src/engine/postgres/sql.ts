@@ -1,0 +1,175 @@
+import type { Column, Value } from './types';
+
+export type Comparison = '=' | '<>' | '<' | '>' | '<=' | '>=';
+export interface Condition {
+  col: string;
+  op: Comparison;
+  value: Value;
+}
+export type Assignment = { col: string; value: Value } | { col: string; from: string; delta: number };
+
+export type Statement =
+  | { type: 'create'; table: string; cols: Column[] }
+  | { type: 'insert'; table: string; cols: string[] | null; rows: Value[][] }
+  | { type: 'select'; table: string; cols: string[] | null; where: Condition[] }
+  | { type: 'update'; table: string; set: Assignment[]; where: Condition[] }
+  | { type: 'delete'; table: string; where: Condition[] }
+  | { type: 'vacuum'; table: string | null }
+  | { type: 'checkpoint' };
+
+type Token =
+  { t: 'str'; v: string } | { t: 'num'; v: number } | { t: 'word'; v: string } | { t: 'op'; v: string };
+
+const TOKEN = /\s*(?:('(?:[^']|'')*')|(-?\d+(?![\w.]))|([A-Za-z_]\w*)|(<=|>=|<>|!=|[(),*=<>;+\-]))/y;
+const TYPES: Record<string, Column['type']> = {
+  int: 'int',
+  integer: 'int',
+  int4: 'int',
+  text: 'text',
+  varchar: 'text',
+};
+
+function fail(message: string): never {
+  throw new Error(message);
+}
+
+function tokenize(sql: string): Token[] {
+  const src = sql.replace(/--.*$/gm, '').trim();
+  const tokens: Token[] = [];
+  TOKEN.lastIndex = 0;
+  while (TOKEN.lastIndex < src.length) {
+    const at = TOKEN.lastIndex;
+    const m = TOKEN.exec(src);
+    if (!m) fail(`syntax error near "${src.slice(at, at + 12).trim()}"`);
+    if (m[1] !== undefined) tokens.push({ t: 'str', v: m[1].slice(1, -1).replace(/''/g, "'") });
+    else if (m[2] !== undefined) tokens.push({ t: 'num', v: Number(m[2]) });
+    else if (m[3] !== undefined) tokens.push({ t: 'word', v: m[3].toLowerCase() });
+    else tokens.push({ t: 'op', v: m[4] });
+  }
+  if (tokens.at(-1)?.v === ';') tokens.pop();
+  if (tokens.some((k) => k.t === 'op' && k.v === ';')) fail('run one statement at a time');
+  return tokens;
+}
+
+/** A small recursive-descent parser for the statements the engine understands. */
+export function parse(sql: string): Statement {
+  const tokens = tokenize(sql);
+  let i = 0;
+  const peek = (): Token | undefined => tokens[i];
+  const show = (k: Token | undefined) => (k ? `"${k.v}"` : 'end of statement');
+  const is = (v: string) => {
+    const k = peek();
+    return !!k && (k.t === 'word' || k.t === 'op') && k.v === v;
+  };
+  const eat = (v: string) => is(v) && !!++i;
+  const need = (...words: string[]) => {
+    for (const w of words) if (!eat(w)) fail(`expected ${w.toUpperCase()} but found ${show(peek())}`);
+  };
+  const name = (): string => {
+    const k = peek();
+    if (k?.t !== 'word') fail(`expected a name but found ${show(k)}`);
+    i++;
+    return k.v;
+  };
+  const value = (): Value => {
+    const k = peek();
+    if (k?.t === 'num' || k?.t === 'str') {
+      i++;
+      return k.v;
+    }
+    if (eat('null')) return null;
+    fail(`expected a value but found ${show(k)}`);
+  };
+  const commaList = <T>(item: () => T): T[] => {
+    const out = [item()];
+    while (eat(',')) out.push(item());
+    return out;
+  };
+  const inParens = <T>(item: () => T): T[] => {
+    need('(');
+    const out = commaList(item);
+    need(')');
+    return out;
+  };
+  const where = (): Condition[] => {
+    const out: Condition[] = [];
+    if (!eat('where')) return out;
+    do {
+      const col = name();
+      if (eat('between')) {
+        out.push({ col, op: '>=', value: value() });
+        need('and');
+        out.push({ col, op: '<=', value: value() });
+        continue;
+      }
+      const k = peek();
+      if (k?.t !== 'op' || !['=', '<', '>', '<=', '>=', '<>', '!='].includes(k.v))
+        fail(`expected a comparison but found ${show(k)}`);
+      i++;
+      out.push({ col, op: (k.v === '!=' ? '<>' : k.v) as Comparison, value: value() });
+    } while (eat('and'));
+    return out;
+  };
+  const column = (): Column => {
+    const col = name();
+    const given = name();
+    const type = TYPES[given] ?? fail(`type "${given}" is not supported here: use int or text`);
+    if (is('(')) inParens(value);
+    const out: Column = { name: col, type };
+    for (;;) {
+      if (eat('primary')) {
+        need('key');
+        out.pk = true;
+      } else if (eat('not')) need('null');
+      else return out;
+    }
+  };
+  const assignment = (): Assignment => {
+    const col = name();
+    need('=');
+    const k = peek();
+    if (k?.t !== 'word' || k.v === 'null') return { col, value: value() };
+    const from = name();
+    const number = () => {
+      const v = value();
+      return typeof v === 'number' ? v : fail('expected a number');
+    };
+    const next = peek();
+    if (eat('+')) return { col, from, delta: number() };
+    if (eat('-')) return { col, from, delta: -number() };
+    // "age -1" is tokenized as a negative number
+    if (next?.t === 'num' && next.v < 0) return { col, from, delta: number() };
+    return { col, from, delta: 0 };
+  };
+
+  let out: Statement;
+  if (eat('create')) {
+    need('table');
+    const table = name();
+    const cols = inParens(column);
+    if (cols.filter((c) => c.pk).length > 1) fail('only one primary key column is supported');
+    if (new Set(cols.map((c) => c.name)).size < cols.length) fail('a column name is used twice');
+    out = { type: 'create', table, cols };
+  } else if (eat('insert')) {
+    need('into');
+    const table = name();
+    const cols = is('(') ? inParens(name) : null;
+    need('values');
+    out = { type: 'insert', table, cols, rows: commaList(() => inParens(value)) };
+  } else if (eat('select')) {
+    const cols = eat('*') ? null : commaList(name);
+    need('from');
+    out = { type: 'select', cols, table: name(), where: where() };
+  } else if (eat('update')) {
+    const table = name();
+    need('set');
+    out = { type: 'update', table, set: commaList(assignment), where: where() };
+  } else if (eat('delete')) {
+    need('from');
+    out = { type: 'delete', table: name(), where: where() };
+  } else if (eat('vacuum')) out = { type: 'vacuum', table: peek() ? name() : null };
+  else if (eat('checkpoint')) out = { type: 'checkpoint' };
+  else fail('try CREATE TABLE, INSERT, SELECT, UPDATE, DELETE, VACUUM or CHECKPOINT');
+  if (i < tokens.length) fail(`did not expect ${show(peek())}`);
+  return out;
+}
