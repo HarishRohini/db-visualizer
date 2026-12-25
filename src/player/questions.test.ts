@@ -2,11 +2,12 @@ import { describe, expect, it } from 'vitest';
 import type { StepBase } from '../engine/types';
 import { makeConfig, SAMPLES } from '../pages/nosql/journey';
 import { config as postgres } from '../pages/postgres/journey';
+import { config as sessions } from '../pages/sessions/stories';
 import { PROBLEMS } from '../pages/problems/problems';
 import { createReducer, initialState, isWaiting, outcomeOf, type JourneyConfig } from './state';
 
 /** Play a journey to the end and collect the right answers on the way. */
-function rightAnswers<Db, Step extends StepBase<Db>>(config: JourneyConfig<Db, Step>) {
+function rightAnswers<Db, Step extends StepBase<Db>>(config: JourneyConfig<Db, Step>, mayFail = '') {
   const reducer = createReducer(config);
   let state = initialState(config);
   const found: Record<string, string[]> = {};
@@ -20,7 +21,7 @@ function rightAnswers<Db, Step extends StepBase<Db>>(config: JourneyConfig<Db, S
     }
     state = reducer(state, { type: 'next' });
     if (state.run && beat.question && !beat.question.instant) collect();
-    expect(state.run?.error ?? null).toBeNull();
+    if (beat.id !== mayFail) expect(state.run?.error ?? null).toBeNull();
     if (state.mode === 'guided') {
       const { learned } = config.beats[state.beat];
       if (typeof learned === 'function' && state.run)
@@ -48,6 +49,16 @@ describe('every question has exactly one right answer', () => {
       'two-orders': ['01, 03, 04: by _id'],
       change: ['A marker is written that says he is gone'],
       find: ['Only one'],
+    });
+  });
+  it('Two sessions', () => {
+    expect(rightAnswers(sessions, 'deadlock')).toEqual({
+      'other-reads': ['36, the old age'],
+      repeatable: ['37, the same as the first time'],
+      blocked: ['B has to wait'],
+      released: ['38'],
+      deadlock: ['One of them gets an error'],
+      churn: ['None'],
     });
   });
   it('Problems', () => {

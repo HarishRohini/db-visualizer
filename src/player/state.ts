@@ -136,7 +136,11 @@ export function createReducer<Db, Step extends StepBase<Db>>(config: JourneyConf
     let error: string | null = null;
     for (const c of commands) {
       const r = config.run(end, c);
-      steps.push(...(brief ? r.steps.filter((s) => !s.minor) : r.steps));
+      const shown = brief ? r.steps.filter((s) => !s.minor) : [...r.steps];
+      const last = shown.at(-1);
+      // What was left out may have changed something, and the picture has to end up right.
+      if (last) shown[shown.length - 1] = { ...last, db: r.db };
+      steps.push(...shown);
       end = r.db;
       result = r.result;
       error = r.error ?? error;

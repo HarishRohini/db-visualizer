@@ -20,6 +20,12 @@ export const POSTGRES_TERMS: Record<string, string> = {
   bloat: 'Space taken by dead row versions, which scans still have to step over.',
   'visibility map':
     'A small extra file with a mark for each table page on which every row is visible to everyone.',
+  snapshot:
+    'A note of which transactions had finished at one moment. It decides which row versions a query counts.',
+  'READ COMMITTED':
+    'The default level. Every statement takes a new snapshot, so it sees what has been committed by then.',
+  'REPEATABLE READ':
+    'A level where the whole transaction works with one snapshot, taken by its first statement.',
   planner: 'The part of PostgreSQL that decides how to run a query.',
   pg_class: 'The system table with one line for every table and index.',
   pg_attribute: 'The system table with one line for every column.',

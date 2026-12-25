@@ -280,3 +280,41 @@ test('Race: run a workload to the end and compare', async ({ page }) => {
   await button(page, 'To the end').click();
   await expect(page.getByTestId('race-result')).toContainText('to data files');
 });
+
+test('Sessions: a wait and a deadlock', async ({ page }) => {
+  await page.goto('/#sessions');
+  await button(page, 'Explore').click();
+  const console_ = (name: string) => page.getByRole('region', { name: `Session ${name}`, exact: true });
+  const group = (name: string) => page.locator('.experiments:visible > div', { hasText: `Session ${name}` });
+  const finish = async () => {
+    const next = page.getByTestId('next').filter({ visible: true });
+    while (await next.count()) await next.click();
+  };
+  const update = async (name: string, who: string) => {
+    await group(name)
+      .getByRole('button', { name: `Update ${who}` })
+      .click();
+    await finish();
+  };
+  await group('A').getByRole('button', { name: 'Begin', exact: true }).click();
+  await update('A', 'Ada');
+  await update('B', 'Ada');
+  await expect(console_('B')).toContainText('waiting for transaction');
+  await expect(group('B').getByRole('button', { name: 'Read all' })).toBeDisabled();
+  await group('A').getByRole('button', { name: 'Commit' }).click();
+  await finish();
+  await expect(console_('B')).toContainText('UPDATE 1');
+
+  for (const n of ['A', 'B']) await group(n).getByRole('button', { name: 'Begin', exact: true }).click();
+  await update('A', 'Ada');
+  await update('B', 'Bob');
+  await update('A', 'Bob');
+  await update('B', 'Ada');
+  await expect(console_('B')).toContainText('ERROR: deadlock detected');
+  await expect(console_('A')).not.toContainText('waiting');
+
+  await page.getByRole('button', { name: 'Session B', exact: true }).click();
+  await page.getByLabel('Run SQL as').fill('ROLLBACK');
+  await button(page, 'Run').click();
+  await expect(console_('B')).toContainText('no open transaction');
+});

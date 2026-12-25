@@ -2,20 +2,27 @@ import { useEffect, useState } from 'react';
 import { NoSqlPage } from './pages/nosql/NoSqlPage';
 import { isProblemHash, ProblemsPage } from './pages/problems/ProblemsPage';
 import { RacePage } from './pages/race/RacePage';
+import { SessionsPage } from './pages/sessions/SessionsPage';
 import { PostgresPage } from './pages/postgres/PostgresPage';
 
-const PAGES = { postgres: 'PostgreSQL', nosql: 'NoSQL', problems: 'Problems', race: 'Race' } as const;
+const PAGES = {
+  postgres: 'PostgreSQL',
+  nosql: 'NoSQL',
+  problems: 'Problems',
+  race: 'Race',
+  sessions: 'Sessions',
+} as const;
 type PageId = keyof typeof PAGES;
 
 const fromHash = (): PageId => {
   const id = location.hash.slice(1);
-  return isProblemHash(id) ? 'problems' : id === 'nosql' || id === 'race' ? id : 'postgres';
+  return isProblemHash(id) ? 'problems' : Object.hasOwn(PAGES, id) ? (id as PageId) : 'postgres';
 };
 
 export function App() {
   const [page, setPage] = useState(fromHash);
-  const [raceOpened, setRaceOpened] = useState(page === 'race');
-  if (page === 'race' && !raceOpened) setRaceOpened(true);
+  const [opened, setOpened] = useState<PageId[]>([page]);
+  if (!opened.includes(page)) setOpened([...opened, page]);
   useEffect(() => {
     const onHash = () => setPage(fromHash());
     addEventListener('hashchange', onHash);
@@ -34,7 +41,7 @@ export function App() {
           ))}
         </nav>
       </header>
-      {/* All stay mounted so that switching does not lose anyone's place. */}
+      {/* All stay mounted once opened, so that switching does not lose anyone's place. */}
       <main hidden={page !== 'postgres'}>
         <PostgresPage active={page === 'postgres'} />
       </main>
@@ -44,7 +51,10 @@ export function App() {
       <main hidden={page !== 'problems'}>
         <ProblemsPage active={page === 'problems'} />
       </main>
-      <main hidden={page !== 'race'}>{raceOpened && <RacePage active={page === 'race'} />}</main>
+      <main hidden={page !== 'sessions'}>
+        {opened.includes('sessions') && <SessionsPage active={page === 'sessions'} />}
+      </main>
+      <main hidden={page !== 'race'}>{opened.includes('race') && <RacePage active={page === 'race'} />}</main>
     </>
   );
 }

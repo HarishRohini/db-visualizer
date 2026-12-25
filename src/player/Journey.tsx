@@ -34,7 +34,9 @@ interface Props<Db, Step extends StepBase<Db>> {
   terms: Record<string, string>;
   why: Record<string, string>;
   experiments: { group: string; items: Experiment<Db>[] }[];
-  bulk: { label: string; commands: (db: Db) => string[] };
+  bulk?: { label: string; commands: (db: Db) => string[] };
+  /** Who can run a command. It is then written as `A: command`. */
+  speakers?: string[];
   placeholder: string;
   inputLabel: string;
   exploreIntro: string;
@@ -54,6 +56,7 @@ export function Journey<Db, Step extends StepBase<Db>>(props: Props<Db, Step>) {
   const [speed, setSpeed] = useState(1);
   const id = useId();
   const [text, setText] = useState('');
+  const [speaker, setSpeaker] = useState(props.speakers?.[0]);
   const scene = useRef<HTMLDivElement>(null);
   const layer = useRef<HTMLDivElement>(null);
   const guide = useRef<HTMLDivElement>(null);
@@ -134,9 +137,12 @@ export function Journey<Db, Step extends StepBase<Db>>(props: Props<Db, Step>) {
     dispatch(action);
   };
   const submit = (command: string) => {
-    setText(command);
+    if (speaker) setSpeaker(command[0]);
+    setText(speaker ? command.slice(3) : command);
     act({ type: 'command', command });
   };
+
+  const submitText = () => submit(speaker ? `${speaker}: ${text}` : text);
 
   const nextLabel = !last
     ? 'Next'
@@ -208,10 +214,23 @@ export function Journey<Db, Step extends StepBase<Db>>(props: Props<Db, Step>) {
                 <form
                   onSubmit={(e) => {
                     e.preventDefault();
-                    submit(text);
+                    submitText();
                   }}
                 >
-                  <label htmlFor={`command-${id}`}>{props.inputLabel}</label>
+                  <div className="row">
+                    <label htmlFor={`command-${id}`}>{props.inputLabel}</label>
+                    {props.speakers?.map((s) => (
+                      <button
+                        key={s}
+                        type="button"
+                        aria-label={`Session ${s}`}
+                        aria-pressed={s === speaker}
+                        onClick={() => setSpeaker(s)}
+                      >
+                        {s}
+                      </button>
+                    ))}
+                  </div>
                   <textarea
                     id={`command-${id}`}
                     rows={3}
@@ -223,7 +242,7 @@ export function Journey<Db, Step extends StepBase<Db>>(props: Props<Db, Step>) {
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' && !e.shiftKey) {
                         e.preventDefault();
-                        submit(text);
+                        submitText();
                       }
                     }}
                   />
@@ -237,12 +256,14 @@ export function Journey<Db, Step extends StepBase<Db>>(props: Props<Db, Step>) {
                     <button type="button" disabled={!run} onClick={() => act({ type: 'undo' })}>
                       Undo
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => act({ type: 'bulk', commands: bulk.commands(state.db) })}
-                    >
-                      {bulk.label}
-                    </button>
+                    {bulk && (
+                      <button
+                        type="button"
+                        onClick={() => act({ type: 'bulk', commands: bulk.commands(state.db) })}
+                      >
+                        {bulk.label}
+                      </button>
+                    )}
                   </div>
                 </form>
               </section>

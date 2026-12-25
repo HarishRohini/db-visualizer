@@ -19,6 +19,9 @@
 .race {
   --field: light-dark(#cdeaf6, #11293a);
 }
+.sessions {
+  --field: light-dark(#ecdffb, #271a38);
+}
 .problems {
   --field: light-dark(#dcd2ff, #221b3a);
 }
@@ -1332,6 +1335,110 @@ h4.real {
   margin-top: 8px;
 }
 
+/* Two sessions */
+.sessions .page button:disabled {
+  opacity: 1;
+  cursor: default;
+}
+.consoles {
+  margin-bottom: 16px;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px;
+}
+.session {
+  padding: 12px 14px;
+  border: 1.5px solid var(--line);
+  background: var(--bg);
+  min-height: 190px;
+  min-width: 0;
+}
+.session.active {
+  box-shadow: 0 0 0 3px var(--ink);
+}
+.session.waiting {
+  border-style: dashed;
+}
+.session header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 8px;
+  margin-bottom: 8px;
+}
+.session ol,
+.session ul,
+.transactions {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.session ol {
+  display: grid;
+  gap: 9px;
+  font-size: 14px;
+}
+.session code {
+  display: block;
+  overflow-wrap: anywhere;
+}
+.session ul {
+  padding-left: 10px;
+  border-left: 3px solid var(--line);
+  margin: 3px 0;
+}
+.session pre {
+  overflow-x: auto;
+  margin: 4px 0;
+  font: 13px/1.4 var(--mono);
+}
+.session ol span {
+  color: var(--muted);
+}
+.session ol .error,
+.session ol .wait {
+  padding: 1px 6px;
+  color: var(--on-tone);
+  background: var(--write);
+}
+.session ol .wait {
+  background: var(--read);
+}
+.who {
+  display: inline-grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--bg);
+  background: var(--ink);
+}
+.who.s-B,
+.s-B .who {
+  color: var(--ink);
+  background: var(--bg);
+  box-shadow: inset 0 0 0 2px var(--ink);
+}
+.seers {
+  display: inline-flex;
+  gap: 3px;
+}
+.transactions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 18px;
+  font-size: 15px;
+}
+.transactions .running {
+  color: var(--read);
+  font-weight: 600;
+}
+.transactions .failed {
+  text-decoration: line-through;
+}
+
 /* The race */
 .race {
   display: grid;
@@ -1488,6 +1595,15 @@ h4.real {
   }
 }
 @media (max-width: 700px) {
+  .consoles {
+    gap: 8px;
+  }
+  .session {
+    padding: 9px;
+  }
+  .session ol {
+    font-size: 13px;
+  }
   .race {
     padding: 20px 16px 40px;
   }
@@ -1498,8 +1614,8 @@ h4.real {
     gap: 5px;
   }
   .site .button {
-    padding: 6px 10px;
-    font-size: 13px;
+    padding: 6px 7px;
+    font-size: 12.5px;
   }
   .how div {
     grid-template-columns: 1fr;

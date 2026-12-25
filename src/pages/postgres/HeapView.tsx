@@ -5,6 +5,7 @@ import {
   isVisible,
   PAGE_SIZE,
   rowKey,
+  viewOf,
   type PgDb,
   type PgStep,
   type Table,
@@ -24,10 +25,12 @@ interface Props {
   detail: boolean;
   /** Pages to point out. */
   lit: string[];
-  onSelect: (s: Selection) => void;
+  onSelect?: (s: Selection) => void;
+  /** Sessions to show on every version that they can see. */
+  viewers?: string[];
 }
 
-export function HeapView({ db, table, before, step, detail, lit, onSelect }: Props) {
+export function HeapView({ db, table, before, step, detail, lit, onSelect, viewers }: Props) {
   if (!table.heap.length) return <p className="blank">0 bytes. The file has no pages yet.</p>;
 
   /** Where a new row version came from: the version it replaces, or the statement. */
@@ -54,7 +57,11 @@ export function HeapView({ db, table, before, step, detail, lit, onSelect }: Pro
             key={p}
             className={`page ${touched ? (changed ? 'write' : 'read') : ''} ${lit.includes(id) ? 'lit' : ''}`}
           >
-            <button className="page-head" onClick={() => onSelect({ type: 'page', key: id })}>
+            <button
+              className="page-head"
+              disabled={!onSelect}
+              onClick={() => onSelect?.({ type: 'page', key: id })}
+            >
               <b>Page {p}</b>
               <small>
                 {detail
@@ -90,28 +97,47 @@ export function HeapView({ db, table, before, step, detail, lit, onSelect }: Pro
               const key = rowKey(table.name, p, slot);
               const was = before?.heap[p]?.slots[slot - 1];
               const on = !!step?.rows.includes(key);
-              const visible: boolean = isVisible(db, page.slots[slot - 1]);
+              const seers = viewers?.filter((v) => isVisible(db, page.slots[slot - 1], viewOf(db, v)));
+              const visible: boolean = seers ? seers.length > 0 : isVisible(db, page.slots[slot - 1]);
               const isNew = on && !isTuple(was);
               const stamped = on && isTuple(was) && was.xmax !== row.xmax;
               const moved = row.ctid[0] !== p || row.ctid[1] !== slot;
               const tone = on ? (isNew || stamped ? 'write' : 'read') : '';
               let label = '';
-              if (isNew) label = 'New';
+              if (on && step && /^(wait|deadlock)$/.test(step.kind)) label = 'Locked';
+              else if (isNew) label = 'New';
               else if (stamped) label = moved ? 'Replaced' : 'Deleted';
               else if (!visible)
-                label = db.aborted[row.xmin] ? 'Failed insert' : moved ? 'Old version' : 'Deleted';
-              else if (on && tone === 'read') label = 'Found';
+                label = db.aborted[row.xmin]
+                  ? row.fromUpdate
+                    ? 'Undone'
+                    : 'Failed insert'
+                  : moved
+                    ? 'Old version'
+                    : 'Deleted';
+              else if (on && tone === 'read') label = step?.kind === 'vacuum-scan' ? 'Kept' : 'Found';
               return (
                 <button
                   key={`${slot}:${row.xmin}`}
                   className={`tuple ${tone} ${visible ? '' : 'dead'}`}
-                  onClick={() => onSelect({ type: 'row', key })}
+                  disabled={!onSelect}
+                  onClick={() => onSelect?.({ type: 'row', key })}
                   data-row={key}
                   data-fid={rowFid(table.name, p, slot, row.xmin)}
                   data-from={source(p, slot, row)}
                   data-focus={on ? 'item' : undefined}
                 >
                   <span className="values">{row.values.map((v) => v ?? 'null').join(' · ')}</span>
+                  {seers && (
+                    <span className="seers">
+                      {seers.map((v) => (
+                        <b key={v} className={`who s-${v}`} title={`Session ${v} sees this`}>
+                          {v}
+                        </b>
+                      ))}
+                      {!seers.length && <small>nobody</small>}
+                    </span>
+                  )}
                   {label && <span className={`tag ${tone}`}>{label}</span>}
                   {detail && (
                     <small>
