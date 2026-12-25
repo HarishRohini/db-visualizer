@@ -55,3 +55,7 @@ Chapters are data. To add one, add a beat to `journey.ts` in the page's folder.
 - The PostgreSQL planner follows simple rules instead of estimating costs.
 - NoSQL memory holds 4 documents instead of megabytes, and there are two levels of files.
 - The behaviour has not been compared with real servers.
+
+## What is next
+
+See the [roadmap](docs/roadmap.md).
