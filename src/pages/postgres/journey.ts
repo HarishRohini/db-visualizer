@@ -1,4 +1,5 @@
 import {
+  compareKeys,
   deadCount,
   emptyDb,
   freeSpace,
@@ -15,7 +16,7 @@ import type { ActiveRun, Beat, Experiment, JourneyConfig } from '../../player/st
 
 const insert = (id: number, name: string, age: number) =>
   `INSERT INTO users VALUES (${id}, '${name}', ${age})`;
-const leaves = (db: PgDb) => Object.values(db.tables.users.nodes).filter((n) => n.leaf);
+const leaves = (db: PgDb) => Object.values(db.tables.users.indexes[0].nodes).filter((n) => n.leaf);
 const pageOf = (db: PgDb, id: number) =>
   db.tables.users.heap.findIndex((p) => p.slots.some((s) => isVisible(db, s) && s.values[0] === id));
 const pagesOnDisk = (db: PgDb) => Object.keys(db.disk).length > 0;
@@ -91,7 +92,9 @@ export const beats: Beat<PgDb, PgStep>[] = [
         {
           text: 'It goes last, out of order',
           right: ({ after }) =>
-            leaves(after).some((l) => l.keys.some((k, i) => i > 0 && k.key < l.keys[i - 1].key)),
+            leaves(after).some((l) =>
+              l.keys.some((k, i) => i > 0 && compareKeys(k.key, l.keys[i - 1].key) < 0),
+            ),
           reason: 'The index is only quick to search because its keys are always in order.',
         },
       ],
@@ -341,7 +344,7 @@ export function summary(run: ActiveRun<PgDb, PgStep>, last: PgStep) {
   const t = last.table ? db.tables[last.table] : undefined;
   const did = (kind: string) => run.steps.some((s) => s.kind === kind);
   const cost = `${plural(stats.reads, 'page')} read from disk, ${stats.hits} found in memory, ${stats.writes} written to disk, ${plural(stats.wal, 'log record')}.`;
-  const total = t ? t.heap.length + Object.keys(t.nodes).length : 0;
+  const total = t ? t.heap.length + Object.keys(t.indexes[0]?.nodes ?? {}).length : 0;
   const touched = last.visited.filter((p) => !p.endsWith('_pkey:0')).length;
   const dead = t ? plural(deadCount(db, t), 'dead version') : '';
   const text = () => {

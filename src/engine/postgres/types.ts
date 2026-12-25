@@ -33,8 +33,10 @@ export interface HeapPage {
   slots: Slot[];
 }
 
+/** One value for each column of the index. */
+export type Key = Value[];
 export interface IndexEntry {
-  key: number | string;
+  key: Key;
   page: number;
   slot: number;
 }
@@ -46,15 +48,23 @@ export interface IndexNode {
   next: number;
 }
 
+export interface Index {
+  /** Also the name of its file. */
+  name: string;
+  cols: string[];
+  unique: boolean;
+  nodes: Record<number, IndexNode>;
+  /** Block number of the root, or 0 while the index is empty. */
+  root: number;
+  lastBlock: number;
+}
+
 export interface Table {
   name: string;
   cols: Column[];
   heap: HeapPage[];
-  /** False until the index file has been created. */
-  hasIndex: boolean;
-  nodes: Record<number, IndexNode>;
-  root: number;
-  lastBlock: number;
+  /** The primary key, if there is one, comes first. */
+  indexes: Index[];
 }
 
 export interface Frame {
@@ -90,8 +100,10 @@ export interface PgFocus {
   pages?: string[];
   /** Rows being touched, as `users:0:4`. */
   rows?: string[];
+  /** The index this step works on. */
+  index?: string;
   /** Key to highlight in the index. */
-  key?: number | string;
+  key?: Key;
   /** Index entry to highlight and connect to its row. */
   entry?: IndexEntry;
   /** The values on their way in. */

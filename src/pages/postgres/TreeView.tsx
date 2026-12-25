@@ -1,15 +1,24 @@
 import { useLayoutEffect, useRef } from 'react';
-import { compareEntries, indexKey, type IndexEntry, type PgStep, type Table } from '../../engine/postgres';
+import {
+  compareEntries,
+  compareKeys,
+  indexKey,
+  showKey,
+  type Index,
+  type IndexEntry,
+  type PgStep,
+} from '../../engine/postgres';
 
 const KEY = { w: 50, h: 34 };
 const GAP = { x: 30, y: 62 };
 const TOP = 26;
 
-export const entryFid = (table: string, e: IndexEntry) => `key:${table}:${e.key}:${e.page}:${e.slot}`;
-const signFid = (table: string, e: IndexEntry) => `sign:${table}:${e.key}:${e.page}:${e.slot}`;
+export const entryFid = (index: string, e: IndexEntry) =>
+  `key:${index}:${showKey(e.key)}:${e.page}:${e.slot}`;
+const signFid = (index: string, e: IndexEntry) => `sign:${index}:${showKey(e.key)}:${e.page}:${e.slot}`;
 
 /** Position every block: leaves side by side, parents centred above their children. */
-function layout(t: Table) {
+function layout(t: Index) {
   const levels: number[][] = [];
   for (let first = t.root; first; first = t.nodes[first].children[0]) {
     const level: number[] = [];
@@ -47,20 +56,20 @@ function layout(t: Table) {
 }
 
 interface Props {
-  table: Table;
-  before: Table | undefined;
+  index: Index;
+  before: Index | undefined;
   step: PgStep | null;
   rowFid: (e: IndexEntry) => string;
 }
 
-export function TreeView({ table, before, step, rowFid }: Props) {
+export function TreeView({ index, before, step, rowFid }: Props) {
   const scroller = useRef<HTMLDivElement>(null);
-  const { blocks, at, width, height } = layout(table);
-  const id = (b: number) => indexKey(table.name, b);
+  const { blocks, at, width, height } = layout(index);
+  const id = (b: number) => indexKey(index.name, b);
   const visited = (b: number) => !!step?.visited.includes(id(b));
   const state = (b: number) => {
     if (!step?.pages.includes(id(b))) return visited(b) ? 'seen' : '';
-    return JSON.stringify(before?.nodes[b]) === JSON.stringify(table.nodes[b]) ? 'read' : 'write';
+    return JSON.stringify(before?.nodes[b]) === JSON.stringify(index.nodes[b]) ? 'read' : 'write';
   };
   const focus = blocks.find((b) => step?.pages.includes(id(b)));
 
@@ -77,7 +86,7 @@ export function TreeView({ table, before, step, rowFid }: Props) {
       <div className="tree" style={{ width, height }}>
         <svg width={width} height={height} aria-hidden="true">
           {blocks.flatMap((b) => {
-            const node = table.nodes[b];
+            const node = index.nodes[b];
             const p = at[b];
             const lines = node.children.map((c, i) => {
               const sx = p.x + i * KEY.w;
@@ -102,11 +111,11 @@ export function TreeView({ table, before, step, rowFid }: Props) {
           })}
         </svg>
         {blocks.map((b) => {
-          const node = table.nodes[b];
+          const node = index.nodes[b];
           const p = at[b];
           const s = state(b);
           const label =
-            b === table.root
+            b === index.root
               ? node.leaf
                 ? 'root and leaf'
                 : 'root'
@@ -125,18 +134,23 @@ export function TreeView({ table, before, step, rowFid }: Props) {
               </span>
               {node.keys.map((k, i) => {
                 const isEntry = !!step?.entry && node.leaf && compareEntries(step.entry, k) === 0;
-                const hit = isEntry || (node.leaf && step?.key === k.key && step.pages.includes(id(b)));
+                const hit =
+                  isEntry ||
+                  (node.leaf &&
+                    !!step?.key &&
+                    compareKeys(step.key, k.key) === 0 &&
+                    step.pages.includes(id(b)));
                 const tone = hit ? (s === 'write' ? 'hit-write' : 'hit-read') : '';
                 return (
                   <span
-                    key={`${k.key}:${k.page}:${k.slot}`}
+                    key={`${showKey(k.key)}:${k.page}:${k.slot}`}
                     className={`key ${tone}`}
                     style={{ left: i * KEY.w, width: KEY.w, height: KEY.h }}
-                    data-fid={node.leaf ? entryFid(table.name, k) : signFid(table.name, k)}
-                    data-from={node.leaf ? rowFid(k) : entryFid(table.name, k)}
+                    data-fid={node.leaf ? entryFid(index.name, k) : signFid(index.name, k)}
+                    data-from={node.leaf ? rowFid(k) : entryFid(index.name, k)}
                     data-entry={isEntry ? '' : undefined}
                   >
-                    {k.key}
+                    {showKey(k.key)}
                   </span>
                 );
               })}

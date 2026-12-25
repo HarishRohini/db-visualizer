@@ -22,9 +22,10 @@ const OPS: Record<string, string> = {
   'Storage/TRUNCATE': 'File shortened',
 };
 
-export const pageName = (key: string) => {
+export const pageName = (db: PgDb, key: string) => {
   const [file, n] = key.split(':');
-  return file.endsWith('_pkey') ? `${file.slice(0, -5)} index, block ${n}` : `${file}, page ${n}`;
+  if (db.tables[file]) return `${file}, page ${n}`;
+  return `${file.endsWith('_pkey') ? `${file.slice(0, -5)} index` : file}, block ${n}`;
 };
 
 export function Storage({
@@ -43,7 +44,7 @@ export function Storage({
 }) {
   const keys = Object.values(db.tables).flatMap((t) => [
     ...t.heap.map((_, p) => heapKey(t.name, p)),
-    ...(t.hasIndex ? [0, ...Object.keys(t.nodes).map(Number)].map((b) => indexKey(t.name, b)) : []),
+    ...t.indexes.flatMap((ix) => [0, ...Object.keys(ix.nodes).map(Number)].map((b) => indexKey(ix.name, b))),
   ]);
   const written = (key: string) => step?.kind === 'checkpoint-write' && step.pages.includes(key);
   const covered = <p className="blank">Make your guess first.</p>;
@@ -58,7 +59,7 @@ export function Storage({
                 data-fid={`mem:${f.key}`}
                 className={`tile ${f.dirty ? 'dirty' : ''} ${step?.pages.includes(f.key) ? 'on' : ''}`}
               >
-                <b>{pageName(f.key)}</b>
+                <b>{pageName(db, f.key)}</b>
                 {f.dirty ? 'changed' : 'same as disk'}
                 {detail && `, use count ${f.usage}`}
               </div>
@@ -89,7 +90,7 @@ export function Storage({
                   data-fid={there && !stale ? `disk:${k}` : undefined}
                   data-from={`mem:${k}`}
                 >
-                  <b>{pageName(k)}</b>
+                  <b>{pageName(db, k)}</b>
                   {there ? (stale ? 'out of date' : 'up to date') : 'not written yet'}
                 </div>
               );

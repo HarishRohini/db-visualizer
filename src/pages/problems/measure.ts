@@ -63,7 +63,7 @@ export const AT_RANDOM = (() => {
 
 /** Leaf blocks of the index, and how full they are on average, in percent. */
 export function leavesOf(db: PgDb, keysPerBlock: number) {
-  const leaves = Object.values(db.tables.users.nodes).filter((n) => n.leaf);
+  const leaves = Object.values(db.tables.users.indexes[0].nodes).filter((n) => n.leaf);
   const keys = leaves.reduce((n, l) => n + l.keys.length, 0);
   return { blocks: leaves.length, full: Math.round((100 * keys) / (leaves.length * keysPerBlock)) };
 }

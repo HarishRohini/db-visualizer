@@ -92,7 +92,7 @@ export function CreateScene({ step, db }: { step: PgStep | null; db: PgDb }) {
             </span>
           ))}
           {files
-            .filter((t) => t.hasIndex)
+            .filter((t) => t.indexes.length)
             .map((t) => (
               <span
                 key={t.name}

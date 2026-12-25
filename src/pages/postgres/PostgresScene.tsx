@@ -24,6 +24,7 @@ export function PostgresScene({ step, db, before, beat, guessing }: SceneProps<P
   const name = [step?.table, picked, names[0]].find((n) => n && db.tables[n]);
   const table = name ? db.tables[name] : undefined;
   const old = name ? before.tables[name] : undefined;
+  const index = table?.indexes[0];
   const fidOf = (e: IndexEntry) => {
     const row = table?.heap[e.page]?.slots[e.slot - 1];
     return isTuple(row) ? rowFid(table!.name, e.page, e.slot, row.xmin) : '';
@@ -41,13 +42,18 @@ export function PostgresScene({ step, db, before, beat, guessing }: SceneProps<P
           filled
           active={active('Index')}
         >
-          {table?.root ? (
-            <TreeView table={table} before={old} step={step} rowFid={fidOf} />
+          {table && index?.root ? (
+            <TreeView
+              index={index}
+              before={old?.indexes.find((x) => x.name === index.name)}
+              step={step}
+              rowFid={fidOf}
+            />
           ) : (
             <p className="blank">
               {!table
                 ? 'There is no table yet.'
-                : table.hasIndex
+                : index
                   ? 'Empty. The first row will create the root.'
                   : 'This table has no primary key, so it has no index. Every lookup reads the whole table.'}
             </p>

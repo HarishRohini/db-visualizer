@@ -36,12 +36,13 @@ function checkInvariants(db: PgDb, t: Table) {
       if (rows[i + 1]) expect(r.offset + r.size).toBeLessThanOrEqual(rows[i + 1].offset);
     });
   }
-  if (!t.root) return;
+  const [ix] = t.indexes;
+  if (!ix?.root) return;
   const depths = new Set<number>();
   const leaves: number[] = [];
   const reachable = new Set<string>();
   const walk = (id: number, depth: number, lo?: IndexEntry, hi?: IndexEntry) => {
-    const n = t.nodes[id];
+    const n = ix.nodes[id];
     expect(n.keys.length).toBeLessThanOrEqual(MAX_KEYS);
     for (const k of n.keys) {
       if (lo) expect(compareEntries(k, lo)).toBeGreaterThanOrEqual(0);
@@ -52,16 +53,16 @@ function checkInvariants(db: PgDb, t: Table) {
       leaves.push(id);
       for (const k of n.keys) {
         const f = followChain(db, t, k.page, k.slot);
-        if (f.tuple && f.tuple.values[0] === k.key) reachable.add(String(k.key));
+        if (f.tuple && f.tuple.values[0] === k.key[0]) reachable.add(String(k.key[0]));
       }
       return;
     }
     expect(n.children.length).toBe(n.keys.length + 1);
     n.children.forEach((c, i) => walk(c, depth + 1, n.keys[i - 1] ?? lo, n.keys[i] ?? hi));
   };
-  walk(t.root, 0);
+  walk(ix.root, 0);
   expect(depths.size).toBe(1);
-  leaves.forEach((id, i) => expect(t.nodes[id].next).toBe(leaves[i + 1] ?? 0));
+  leaves.forEach((id, i) => expect(ix.nodes[id].next).toBe(leaves[i + 1] ?? 0));
   for (const row of liveRows(db, t)) expect(reachable.has(String(row[0]))).toBe(true);
 }
 
@@ -79,7 +80,7 @@ describe('create table', () => {
     expect(last.steps[1].db.attributes.map((a) => a.name)).toEqual(['id', 'name', 'age']);
     expect(last.steps[1].db.tables).toEqual({});
     expect(last.db.tables.users.heap).toEqual([]);
-    expect(last.db.tables.users.root).toBe(0);
+    expect(last.db.tables.users.indexes[0].root).toBe(0);
   });
   it('makes no index without a primary key', () => {
     expect(kinds(session('create table t (a int)').last)).not.toContain('create-index');
@@ -108,8 +109,8 @@ describe('the guided insert chapter', () => {
   });
   it('splits the leaf and grows a root on the fifth row', () => {
     expect(kinds(runs[5])).toEqual(expect.arrayContaining(['leaf-full', 'split-leaf', 'new-root']));
-    const t = runs[5].db.tables.users;
-    expect(t.nodes[t.root].keys.map((k) => k.key)).toEqual([25]);
+    const [ix] = runs[5].db.tables.users.indexes;
+    expect(ix.nodes[ix.root].keys.map((k) => k.key)).toEqual([[25]]);
   });
   it('needs a second page for the sixth row', () => {
     expect(kinds(runs[6])).toContain('add-page');
@@ -126,7 +127,7 @@ describe('updates, deletes and vacuum', () => {
   it('keeps the index alone when the copy fits on the same page', () => {
     const { last, db } = session(...start, 'update users set age = age + 1 where id = 1');
     expect(kinds(last)).toContain('update-hot');
-    expect(db.tables.users.nodes[1].keys).toHaveLength(2);
+    expect(db.tables.users.indexes[0].nodes[1].keys).toHaveLength(2);
     expect(run(db, 'select age from users where id = 1').result!.rows).toEqual([[37]]);
   });
   it('leaves a dead version behind until vacuum', () => {
@@ -134,7 +135,7 @@ describe('updates, deletes and vacuum', () => {
     expect(db.tables.users.heap[0].slots.filter(isTuple)).toHaveLength(2);
     const after = run(db, 'vacuum users').db;
     expect(after.tables.users.heap[0].slots.filter(isTuple)).toHaveLength(1);
-    expect(after.tables.users.nodes[1].keys).toHaveLength(1);
+    expect(after.tables.users.indexes[0].nodes[1].keys).toHaveLength(1);
   });
   it('leaves garbage behind when a duplicate key is rejected', () => {
     const { db } = session(...start);

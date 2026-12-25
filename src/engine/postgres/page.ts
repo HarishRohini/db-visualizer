@@ -1,4 +1,4 @@
-import type { Address, Column, HeapPage, IndexEntry, PgDb, Slot, Table, Tuple, Value } from './types';
+import type { Address, Column, HeapPage, IndexEntry, Key, PgDb, Slot, Table, Tuple, Value } from './types';
 
 /** Real pages are 8,192 bytes. These are small so that they fill up after a few rows. */
 export const PAGE_SIZE = 256;
@@ -9,8 +9,18 @@ export const TUPLE_HEADER = 24;
 export const isTuple = (s: Slot | undefined): s is Tuple => s?.kind === 'tuple';
 export const align = (n: number, to: number) => Math.ceil(n / to) * to;
 export const compare = (a: string | number, b: string | number) => (a < b ? -1 : a > b ? 1 : 0);
+/** Column by column, with nulls last. A shorter key only looks at the columns it has. */
+export function compareKeys(a: Key, b: Key): number {
+  for (let i = 0; i < Math.min(a.length, b.length); i++) {
+    const [x, y] = [a[i], b[i]];
+    const c = x === null || y === null ? Number(x === null) - Number(y === null) : compare(x, y);
+    if (c) return c;
+  }
+  return 0;
+}
+export const showKey = (key: Key) => key.map((v) => v ?? 'null').join(', ');
 export const compareEntries = (a: IndexEntry, b: IndexEntry) =>
-  compare(a.key, b.key) || a.page - b.page || a.slot - b.slot;
+  compareKeys(a.key, b.key) || a.page - b.page || a.slot - b.slot;
 
 export interface EncodedField {
   name: string;
@@ -75,6 +85,6 @@ export const deadCount = (db: PgDb, table: Table) =>
   table.heap.flatMap((p) => p.slots).filter((s) => isTuple(s) && !isVisible(db, s)).length;
 
 export const heapKey = (table: string, page: number) => `${table}:${page}`;
-export const indexKey = (table: string, block: number) => `${table}_pkey:${block}`;
+export const indexKey = (index: string, block: number) => `${index}:${block}`;
 export const rowKey = (table: string, page: number, slot: number) => `${table}:${page}:${slot}`;
 export const formatLsn = (n: number) => '0/' + n.toString(16).toUpperCase().padStart(8, '0');

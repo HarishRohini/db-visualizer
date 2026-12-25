@@ -2,6 +2,7 @@ import type { QueryResult } from '../types';
 import {
   compare,
   compareEntries,
+  compareKeys,
   encodeRow,
   fits,
   followChain,
@@ -13,6 +14,7 @@ import {
   PAGE_HEADER,
   PAGE_SIZE,
   rowKey,
+  showKey,
   SLOT_SIZE,
   align,
   upper,
@@ -21,8 +23,10 @@ import { parse, type Condition, type Statement } from './sql';
 import type {
   Address,
   Frame,
+  Index,
   IndexEntry,
   IndexNode,
+  Key,
   PgDb,
   PgFocus,
   PgRun,
@@ -59,19 +63,23 @@ function fail(message: string): never {
 }
 class DuplicateKey extends Error {
   constructor(
-    readonly table: Table,
+    readonly index: Index,
     readonly block: number,
-    readonly key: string | number,
+    readonly key: Key,
   ) {
-    super(`duplicate key value violates unique constraint "${table.name}_pkey": key ${key} already exists`);
+    super(
+      `duplicate key value violates unique constraint "${index.name}": key ${showKey(key)} already exists`,
+    );
   }
 }
 
 const plural = (n: number, one: string, many = one + 's') => (n === 1 ? one : many);
 const pkIndex = (t: Table) => t.cols.findIndex((c) => c.pk);
 const literal = (v: Value) => (typeof v === 'string' ? `'${v}'` : String(v));
+const keyOf = (t: Table, ix: Index, values: Value[]): Key =>
+  ix.cols.map((name) => values[t.cols.findIndex((c) => c.name === name)]);
 /** Sorts before every real entry with the same key. */
-const lowest = (key: string | number): IndexEntry => ({ key, page: -1, slot: 0 });
+const lowest = (key: Key): IndexEntry => ({ key, page: -1, slot: 0 });
 /** Which child to follow: the number of separators that are not greater than the target. */
 const childIndex = (n: IndexNode, e: IndexEntry) => n.keys.filter((k) => compareEntries(k, e) <= 0).length;
 
@@ -237,8 +245,8 @@ class Executor {
       'abort',
       'Log',
       'Abort',
-      `${dup ? `Index block ${dup.block} already points at a visible row with key ${dup.key}.` : e.message} The transaction fails, but the row it had already written stays on its page as a dead version until VACUUM.`,
-      dup ? { pages: [indexKey(dup.table.name, dup.block)], key: dup.key } : {},
+      `${dup ? `Index block ${dup.block} already points at a visible row with key ${showKey(dup.key)}.` : e.message} The transaction fails, but the row it had already written stays on its page as a dead version until VACUUM.`,
+      dup ? { pages: [indexKey(dup.index.name, dup.block)], key: dup.key, index: dup.index.name } : {},
     );
   }
 
@@ -307,10 +315,7 @@ class Executor {
       name,
       cols,
       heap: [],
-      hasIndex: false,
-      nodes: {},
-      root: 0,
-      lastBlock: 0,
+      indexes: [],
     };
     db.tables[name] = table;
     this.log('Storage/CREATE', name);
@@ -321,16 +326,24 @@ class Executor {
       `${name} gets a file on disk that is zero bytes long. No page exists until the first row arrives.`,
     );
     if (pkIndex(table) >= 0) {
-      this.log('Storage/CREATE', `${name}_pkey`);
-      table.hasIndex = true;
+      const ix: Index = {
+        name: `${name}_pkey`,
+        cols: [cols[pkIndex(table)].name],
+        unique: true,
+        nodes: {},
+        root: 0,
+        lastBlock: 0,
+      };
+      this.log('Storage/CREATE', ix.name);
+      table.indexes.push(ix);
       db.classes.push({ name: `${name}_pkey`, kind: 'index' });
-      this.pin(indexKey(name, 0), { dirty: true, isNew: true });
+      this.pin(indexKey(ix.name, 0), { dirty: true, isNew: true });
       this.step(
         'create-index',
         'Disk',
         'Create the primary key index',
         `PRIMARY KEY creates a second file, a B-tree called ${name}_pkey. Its first block, the metapage, will record where the root is. There is no root yet.`,
-        { pages: [indexKey(name, 0)] },
+        { pages: [indexKey(ix.name, 0)] },
       );
     }
     this.commit();
@@ -350,7 +363,6 @@ class Executor {
       return checked;
     });
     this.xid = this.db.nextXid++;
-    const pk = pkIndex(t);
     for (const values of rows) {
       const size = this.rowSize(t, values);
       this.incoming = values;
@@ -363,7 +375,7 @@ class Executor {
         true,
       );
       const [page, slot] = this.storeRow(t, values, size);
-      if (pk >= 0) this.insertEntry(t, { key: values[pk] as string | number, page, slot });
+      for (const ix of t.indexes) this.insertEntry(t, ix, { key: keyOf(t, ix, values), page, slot });
     }
     this.commit();
   }
@@ -448,7 +460,6 @@ class Executor {
 
   private update(q: Extract<Statement, { type: 'update' }>) {
     const t = this.getTable(q.table);
-    const pk = pkIndex(t);
     const setters = q.set.map((a) => {
       const to = this.column(t, a.col);
       if ('value' in a) {
@@ -477,7 +488,7 @@ class Executor {
       const values = [...old.values];
       for (const s of setters) values[s.to] = s.next(old.values);
       const size = this.rowSize(t, values);
-      const sameKey = pk < 0 || values[pk] === old.values[pk];
+      const sameKey = t.indexes.every((ix) => !compareKeys(keyOf(t, ix, values), keyOf(t, ix, old.values)));
       const room = fits(t.heap[page], size);
       const hot = sameKey && room;
       let target = room ? page : t.heap.findIndex((p) => fits(p, size));
@@ -510,8 +521,9 @@ class Executor {
           rows: [rowKey(t.name, page, slot), rowKey(t.name, target, to)],
         },
       );
-      if (!hot && pk >= 0)
-        this.insertEntry(t, { key: values[pk] as string | number, page: target, slot: to });
+      if (!hot)
+        for (const ix of t.indexes)
+          this.insertEntry(t, ix, { key: keyOf(t, ix, values), page: target, slot: to });
     }
     this.commit();
   }
@@ -573,15 +585,15 @@ class Executor {
       ...c,
       value: this.checkValue(t, this.column(t, c.col), c.value, false),
     }));
-    const pk = pkIndex(t);
-    const onKey = conditions.filter(
-      (c) => pk >= 0 && c.col === t.cols[pk].name && c.op !== '<>' && c.value !== null,
-    );
+    const ix = t.indexes[0];
+    const onKey = conditions.filter((c) => c.col === ix?.cols[0] && c.op !== '<>' && c.value !== null);
     const filter = conditions.map((c) => `${c.col} ${c.op} ${literal(c.value)}`).join(' and ');
-    return onKey.length ? this.indexScan(t, conditions, onKey, filter) : this.seqScan(t, conditions, filter);
+    return onKey.length
+      ? this.indexScan(t, ix, conditions, onKey, filter)
+      : this.seqScan(t, conditions, filter);
   }
 
-  private indexScan(t: Table, all: Condition[], onKey: Condition[], filter: string): Address[] {
+  private indexScan(t: Table, ix: Index, all: Condition[], onKey: Condition[], filter: string): Address[] {
     const key = (c: Condition) => c.value as string | number;
     const from = onKey
       .filter((c) => c.op === '=' || c.op === '>' || c.op === '>=')
@@ -598,15 +610,16 @@ class Executor {
       !beyond(v) &&
       onKey.every((c) => c.op !== '>' || compare(v, key(c)) > 0);
     const probe = filter;
+    const firstOf = (e: IndexEntry) => e.key[0] as string | number;
     this.step(
       'plan-index',
       'Query',
       'Plan: use the index',
-      `${filter} filters on the primary key, so the planner can use ${t.name}_pkey instead of reading the whole table. (A real planner would often just read a table this small.)`,
-      { probe },
+      `${filter} filters on the primary key, so the planner can use ${ix.name} instead of reading the whole table. (A real planner would often just read a table this small.)`,
+      { probe, index: ix.name },
     );
     const out: Address[] = [];
-    if (!t.root) {
+    if (!ix.root) {
       this.step(
         'index-empty',
         'Index',
@@ -616,26 +629,26 @@ class Executor {
       return out;
     }
     let block: number;
-    if (from !== undefined) block = this.descend(t, lowest(from), `Look for key ${from}.`, probe).at(-1)!;
+    if (from !== undefined) block = this.descend(ix, lowest([from]), `Look for key ${from}.`, probe).at(-1)!;
     else {
-      block = t.root;
-      while (!t.nodes[block].leaf) {
-        this.pin(indexKey(t.name, block));
+      block = ix.root;
+      while (!ix.nodes[block].leaf) {
+        this.pin(indexKey(ix.name, block));
         this.step(
           'descend-left',
           'Index',
           'Go down the left edge',
           'There is no lower limit, so the search starts at the leftmost leaf.',
-          { pages: [indexKey(t.name, block)], probe },
+          { index: ix.name, pages: [indexKey(ix.name, block)], probe },
         );
-        block = t.nodes[block].children[0];
+        block = ix.nodes[block].children[0];
       }
-      this.pin(indexKey(t.name, block));
+      this.pin(indexKey(ix.name, block));
     }
     for (let first = true; block; first = false) {
-      if (!first) this.pin(indexKey(t.name, block));
-      const node = t.nodes[block];
-      const hits = node.keys.filter((e) => inRange(e.key));
+      if (!first) this.pin(indexKey(ix.name, block));
+      const node = ix.nodes[block];
+      const hits = node.keys.filter((e) => inRange(firstOf(e)));
       const addresses = hits.map((h) => `(${h.page},${h.slot})`).join(', ');
       this.step(
         first ? 'read-leaf' : 'next-leaf',
@@ -644,7 +657,7 @@ class Executor {
         hits.length
           ? `Leaf block ${block} has ${hits.length} matching ${plural(hits.length, 'entry', 'entries')}. Each one gives a row address: ${addresses}.`
           : `Leaf block ${block} has no matching entry.`,
-        { pages: [indexKey(t.name, block)], key: hits[0]?.key, probe },
+        { index: ix.name, pages: [indexKey(ix.name, block)], key: hits[0]?.key, probe },
       );
       for (const e of hits) {
         this.pin(heapKey(t.name, e.page));
@@ -660,8 +673,9 @@ class Executor {
           ok ? 'Fetch the row from the table' : 'Follow the pointer to a dead row',
           ok
             ? `Page ${e.page}, slot ${e.slot} ${via}.`
-            : `Key ${e.key} still points at (${e.page},${e.slot}), but no matching visible version is there. The index does not know which rows are visible, so the table has to be checked.`,
+            : `Key ${showKey(e.key)} still points at (${e.page},${e.slot}), but no matching visible version is there. The index does not know which rows are visible, so the table has to be checked.`,
           {
+            index: ix.name,
             pages: [heapKey(t.name, e.page)],
             rows: found.hops.map(([p, s]) => rowKey(t.name, p, s)),
             key: e.key,
@@ -673,8 +687,8 @@ class Executor {
       }
       const last = node.keys.at(-1);
       // Real leaves store an upper bound (the high key), so a search knows when to stop.
-      const bound = node.next ? t.nodes[node.next].keys[0] : undefined;
-      if (!node.next || (last && beyond(last.key)) || (bound && beyond(bound.key))) break;
+      const bound = node.next ? ix.nodes[node.next].keys[0] : undefined;
+      if (!node.next || (last && beyond(firstOf(last))) || (bound && beyond(firstOf(bound)))) break;
       block = node.next;
     }
     return out;
@@ -719,77 +733,80 @@ class Executor {
   /* ---------- B-tree ---------- */
 
   /** Walk from the root to the leaf where `target` belongs, returning the blocks on the way. */
-  private descend(t: Table, target: IndexEntry, why: string, probe?: string): number[] {
+  private descend(ix: Index, target: IndexEntry, why: string, probe?: string): number[] {
     const path: number[] = [];
-    let block = t.root;
+    let block = ix.root;
     for (;;) {
       path.push(block);
-      this.pin(indexKey(t.name, block));
-      const node = t.nodes[block];
+      this.pin(indexKey(ix.name, block));
+      const node = ix.nodes[block];
       if (node.leaf) return path;
       const i = childIndex(node, target);
       this.step(
         'descend',
         'Index',
-        block === t.root ? 'Start at the root of the index' : 'Go down one level',
+        block === ix.root ? 'Start at the root of the index' : 'Go down one level',
         `${why} Block ${block} only holds signposts to other blocks. This one leads to child ${i + 1} of ${node.children.length}, block ${node.children[i]}.`,
-        { pages: [indexKey(t.name, block)], probe: probe ?? `key ${target.key}` },
+        { index: ix.name, pages: [indexKey(ix.name, block)], probe: probe ?? `key ${showKey(target.key)}` },
         true,
       );
       block = node.children[i];
     }
   }
 
-  private newNode(t: Table, node: IndexNode): number {
-    t.nodes[++t.lastBlock] = node;
-    return t.lastBlock;
+  private newNode(ix: Index, node: IndexNode): number {
+    ix.nodes[++ix.lastBlock] = node;
+    return ix.lastBlock;
   }
 
-  private checkUnique(t: Table, key: string | number) {
-    let block = t.root;
-    while (!t.nodes[block].leaf) block = t.nodes[block].children[childIndex(t.nodes[block], lowest(key))];
-    for (; block; block = t.nodes[block].next) {
-      const { keys } = t.nodes[block];
-      if (keys[0] && compare(keys[0].key, key) > 0) return;
-      const clash = keys.some((e) => e.key === key && followChain(this.db, t, e.page, e.slot).tuple);
-      if (clash) throw new DuplicateKey(t, block, key);
+  private checkUnique(t: Table, ix: Index, key: Key) {
+    let block = ix.root;
+    while (!ix.nodes[block].leaf) block = ix.nodes[block].children[childIndex(ix.nodes[block], lowest(key))];
+    for (; block; block = ix.nodes[block].next) {
+      const { keys } = ix.nodes[block];
+      if (keys[0] && compareKeys(keys[0].key, key) > 0) return;
+      const clash = keys.some(
+        (e) => !compareKeys(e.key, key) && followChain(this.db, t, e.page, e.slot).tuple,
+      );
+      if (clash) throw new DuplicateKey(ix, block, key);
     }
   }
 
-  private insertEntry(t: Table, entry: IndexEntry) {
-    const at = (block: number) => indexKey(t.name, block);
+  private insertEntry(t: Table, ix: Index, entry: IndexEntry) {
+    const at = (block: number) => indexKey(ix.name, block);
     const { key } = entry;
+    const shown = showKey(key);
     const address = `(${entry.page},${entry.slot})`;
-    if (!t.root) {
-      t.root = this.newNode(t, { leaf: true, keys: [entry], children: [], next: 0 });
+    if (!ix.root) {
+      ix.root = this.newNode(ix, { leaf: true, keys: [entry], children: [], next: 0 });
       this.pin(at(0), { dirty: true });
-      this.pin(at(t.root), { dirty: true, isNew: true });
-      this.log('Btree/NEWROOT', `block ${t.root}`);
-      this.log('Btree/INSERT_LEAF', `key ${key}`);
+      this.pin(at(ix.root), { dirty: true, isNew: true });
+      this.log('Btree/NEWROOT', `block ${ix.root}`);
+      this.log('Btree/INSERT_LEAF', `key ${shown}`);
       this.step(
         'first-root',
         'Index',
         'Create the root of the index',
-        `The index gets its first real page, block ${t.root}. It is the root, and also a leaf because the tree has only one level. It stores key ${key} and the row address ${address}, not the row.`,
-        { pages: [at(t.root)], key, entry },
+        `The index gets its first real page, block ${ix.root}. It is the root, and also a leaf because the tree has only one level. It stores key ${shown} and the row address ${address}, not the row.`,
+        { index: ix.name, pages: [at(ix.root)], key, entry },
       );
       return;
     }
-    const path = this.descend(t, entry, `Find where key ${key} belongs.`);
-    this.checkUnique(t, key);
+    const path = this.descend(ix, entry, `Find where key ${shown} belongs.`);
+    if (ix.unique) this.checkUnique(t, ix, key);
     const leaf = path.pop()!;
-    const node = t.nodes[leaf];
+    const node = ix.nodes[leaf];
     if (node.keys.length < MAX_KEYS) {
       node.keys.push(entry);
       node.keys.sort(compareEntries);
       this.pin(at(leaf), { dirty: true });
-      this.log('Btree/INSERT_LEAF', `block ${leaf}, key ${key}`);
+      this.log('Btree/INSERT_LEAF', `block ${leaf}, key ${shown}`);
       this.step(
         'insert-entry',
         'Index',
         'Add the key to the index',
-        `Leaf block ${leaf} has room. Key ${key} slides into sorted position and points at row address ${address}. The row itself is not stored here.`,
-        { pages: [at(leaf)], key, entry },
+        `Leaf block ${leaf} has room. Key ${shown} slides into sorted position and points at row address ${address}. The row itself is not stored here.`,
+        { index: ix.name, pages: [at(leaf)], key, entry },
       );
       return;
     }
@@ -797,73 +814,78 @@ class Executor {
       'leaf-full',
       'Index',
       'The leaf is full',
-      `Key ${key} belongs in leaf block ${leaf}, which already holds ${MAX_KEYS} keys. It has to split.`,
-      { pages: [at(leaf)] },
+      `Key ${shown} belongs in leaf block ${leaf}, which already holds ${MAX_KEYS} keys. It has to split.`,
+      { index: ix.name, pages: [at(leaf)] },
     );
-    const split = this.splitLeaf(t, leaf, entry);
-    this.addToParent(t, path, leaf, split.block, split.separator);
+    const split = this.splitLeaf(ix, leaf, entry);
+    this.addToParent(ix, path, leaf, split.block, split.separator);
   }
 
-  private splitLeaf(t: Table, block: number, entry: IndexEntry) {
-    const at = (b: number) => indexKey(t.name, b);
-    const node = t.nodes[block];
+  private splitLeaf(ix: Index, block: number, entry: IndexEntry) {
+    const at = (b: number) => indexKey(ix.name, b);
+    const node = ix.nodes[block];
     node.keys.push(entry);
     node.keys.sort(compareEntries);
     const ascending = !node.next && node.keys.at(-1) === entry;
     const cut = ascending ? MAX_KEYS : (MAX_KEYS + 1) >> 1;
-    const right = this.newNode(t, { leaf: true, keys: node.keys.splice(cut), children: [], next: node.next });
+    const right = this.newNode(ix, {
+      leaf: true,
+      keys: node.keys.splice(cut),
+      children: [],
+      next: node.next,
+    });
     node.next = right;
     this.pin(at(block), { dirty: true });
     this.pin(at(right), { dirty: true, isNew: true });
-    const side = t.nodes[right].keys.includes(entry) ? 'R' : 'L';
+    const side = ix.nodes[right].keys.includes(entry) ? 'R' : 'L';
     this.log(`Btree/SPLIT_${side}`, `block ${block} into ${block} and ${right}`, 160);
     this.step(
       'split-leaf',
       'Index',
       'Split the leaf',
       `A new leaf, block ${right}, takes the upper keys. ${ascending ? 'This was the rightmost leaf, so the left one stays full: keys arriving in ascending order pack tightly.' : 'The keys are divided about evenly.'} The two leaves are linked, but nothing above points at block ${right} yet.`,
-      { pages: [at(block), at(right)], key: entry.key, entry },
+      { index: ix.name, pages: [at(block), at(right)], key: entry.key, entry },
     );
-    return { block: right, separator: { ...t.nodes[right].keys[0] } };
+    return { block: right, separator: { ...ix.nodes[right].keys[0] } };
   }
 
   /** Tell the level above about a new page, splitting upwards for as long as needed. */
-  private addToParent(t: Table, path: number[], left: number, right: number, separator: IndexEntry) {
-    const at = (b: number) => indexKey(t.name, b);
+  private addToParent(ix: Index, path: number[], left: number, right: number, separator: IndexEntry) {
+    const at = (b: number) => indexKey(ix.name, b);
     const parent = path.pop();
     if (parent === undefined) {
-      t.root = this.newNode(t, { leaf: false, keys: [separator], children: [left, right], next: 0 });
+      ix.root = this.newNode(ix, { leaf: false, keys: [separator], children: [left, right], next: 0 });
       this.pin(at(0), { dirty: true });
-      this.pin(at(t.root), { dirty: true, isNew: true });
-      this.log('Btree/NEWROOT', `block ${t.root}`);
+      this.pin(at(ix.root), { dirty: true, isNew: true });
+      this.log('Btree/NEWROOT', `block ${ix.root}`);
       this.step(
         'new-root',
         'Index',
         'Grow a new root',
-        `The page that split was the root, so block ${t.root} is created above it. It holds one signpost: keys below ${separator.key} are on the left, the rest on the right. This is the only way a B-tree gets taller.`,
-        { pages: [at(t.root)] },
+        `The page that split was the root, so block ${ix.root} is created above it. It holds one signpost: keys below ${showKey(separator.key)} are on the left, the rest on the right. This is the only way a B-tree gets taller.`,
+        { index: ix.name, pages: [at(ix.root)] },
       );
       return;
     }
-    const node = t.nodes[parent];
+    const node = ix.nodes[parent];
     const i = childIndex(node, separator);
     node.keys.splice(i, 0, separator);
     node.children.splice(i + 1, 0, right);
     this.pin(at(parent), { dirty: true });
     if (node.keys.length <= MAX_KEYS) {
-      this.log('Btree/INSERT_UPPER', `block ${parent}, separator ${separator.key}`);
+      this.log('Btree/INSERT_UPPER', `block ${parent}, separator ${showKey(separator.key)}`);
       this.step(
         'link-parent',
         'Index',
         'Link the new page from its parent',
-        `A signpost for ${separator.key} and a pointer to block ${right} go into block ${parent}. It had room, so the split stops here.`,
-        { pages: [at(parent), at(right)] },
+        `A signpost for ${showKey(separator.key)} and a pointer to block ${right} go into block ${parent}. It had room, so the split stops here.`,
+        { index: ix.name, pages: [at(parent), at(right)] },
       );
       return;
     }
     const middle = MAX_KEYS >> 1;
     const up = node.keys[middle];
-    const sibling = this.newNode(t, {
+    const sibling = this.newNode(ix, {
       leaf: false,
       keys: node.keys.slice(middle + 1),
       children: node.children.slice(middle + 1),
@@ -878,10 +900,10 @@ class Executor {
       'split-inner',
       'Index',
       'The split moves up',
-      `The parent, block ${parent}, was full too. It splits into ${parent} and ${sibling}, and its middle key ${up.key} moves up instead of being copied.`,
-      { pages: [at(parent), at(sibling)] },
+      `The parent, block ${parent}, was full too. It splits into ${parent} and ${sibling}, and its middle key ${showKey(up.key)} moves up instead of being copied.`,
+      { index: ix.name, pages: [at(parent), at(sibling)] },
     );
-    this.addToParent(t, path, parent, sibling, up);
+    this.addToParent(ix, path, parent, sibling, up);
   }
 
   /* ---------- vacuum ---------- */
@@ -906,7 +928,8 @@ class Executor {
     );
     if (!dead.length) return;
     const plan = t.heap.map((_, p) => this.planPage(t, p));
-    if (t.root) this.vacuumIndex(t, new Set(plan.flatMap((x, p) => x.unindexed.map((s) => `${p},${s}`))));
+    const gone = new Set(plan.flatMap((x, p) => x.unindexed.map((s) => `${p},${s}`)));
+    for (const ix of t.indexes) if (ix.root) this.vacuumIndex(ix, gone);
     const touched: number[] = [];
     t.heap.forEach((page, p) => {
       const { redirects, unused } = plan[p];
@@ -954,15 +977,15 @@ class Executor {
     return { redirects, unused, unindexed };
   }
 
-  private vacuumIndex(t: Table, gone: Set<string>) {
+  private vacuumIndex(ix: Index, gone: Set<string>) {
     const changed: number[] = [];
-    for (const [id, node] of Object.entries(t.nodes)) {
+    for (const [id, node] of Object.entries(ix.nodes)) {
       if (!node.leaf) continue;
       const kept = node.keys.filter((e) => !gone.has(`${e.page},${e.slot}`));
       if (kept.length === node.keys.length) continue;
       node.keys = kept;
       changed.push(Number(id));
-      this.pin(indexKey(t.name, Number(id)), { dirty: true });
+      this.pin(indexKey(ix.name, Number(id)), { dirty: true });
       this.log('Btree/VACUUM', `block ${id}`);
     }
     this.step(
@@ -972,48 +995,48 @@ class Executor {
       changed.length
         ? `Entries for dead row addresses are removed from ${changed.length} ${plural(changed.length, 'leaf', 'leaves')}. This happens before the slots are freed, so no entry can ever point at a reused slot.`
         : 'No index entry has to go: the dead versions came from HOT updates, which never got entries of their own.',
-      { pages: changed.map((b) => indexKey(t.name, b)) },
+      { index: ix.name, pages: changed.map((b) => indexKey(ix.name, b)) },
     );
     const removed: number[] = [];
-    for (const b of changed) if (b !== t.root && !t.nodes[b].keys.length) this.unlink(t, b, removed);
+    for (const b of changed) if (b !== ix.root && !ix.nodes[b].keys.length) this.unlink(ix, b, removed);
     if (!removed.length) return;
-    this.forget(removed.map((b) => indexKey(t.name, b)));
+    this.forget(removed.map((b) => indexKey(ix.name, b)));
     this.log('Btree/UNLINK_PAGE', `block ${removed.join(', ')}`);
     this.step(
       'unlink-leaf',
       'Index',
       'Take empty pages out of the tree',
       `Block ${removed.join(', ')} had no entries left. Leaves that are only partly empty are never merged.`,
-      { pages: [indexKey(t.name, t.root)] },
+      { index: ix.name, pages: [indexKey(ix.name, ix.root)] },
     );
   }
 
   /** Remove an empty page from its parent, and the parent too if that leaves it empty. */
-  private unlink(t: Table, block: number, removed: number[]): void {
-    const parentId = Object.keys(t.nodes)
+  private unlink(ix: Index, block: number, removed: number[]): void {
+    const parentId = Object.keys(ix.nodes)
       .map(Number)
-      .find((id) => t.nodes[id].children.includes(block))!;
-    const parent = t.nodes[parentId];
+      .find((id) => ix.nodes[id].children.includes(block))!;
+    const parent = ix.nodes[parentId];
     const lastChild = parent.children.length === 1;
-    if (lastChild && parentId === t.root) {
+    if (lastChild && parentId === ix.root) {
       removed.push(
-        ...Object.keys(t.nodes)
+        ...Object.keys(ix.nodes)
           .map(Number)
           .filter((id) => id !== block),
       );
-      t.nodes = { [block]: { leaf: true, keys: [], children: [], next: 0 } };
-      t.root = block;
+      ix.nodes = { [block]: { leaf: true, keys: [], children: [], next: 0 } };
+      ix.root = block;
       return;
     }
-    const left = Object.values(t.nodes).find((n) => n.next === block);
-    if (left) left.next = t.nodes[block].next;
-    delete t.nodes[block];
+    const left = Object.values(ix.nodes).find((n) => n.next === block);
+    if (left) left.next = ix.nodes[block].next;
+    delete ix.nodes[block];
     removed.push(block);
-    if (lastChild) return this.unlink(t, parentId, removed);
+    if (lastChild) return this.unlink(ix, parentId, removed);
     const i = parent.children.indexOf(block);
     parent.children.splice(i, 1);
     parent.keys.splice(Math.min(i, parent.keys.length - 1), 1);
-    this.pin(indexKey(t.name, parentId), { dirty: true });
+    this.pin(indexKey(ix.name, parentId), { dirty: true });
   }
 
   private truncate(t: Table) {
