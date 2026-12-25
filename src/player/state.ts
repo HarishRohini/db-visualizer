@@ -1,4 +1,5 @@
 import type { QueryResult, Run, StepBase } from '../engine/types';
+import type { Shared } from './link';
 
 /** What a screen did to the database. Answers and takeaways are worked out from this, never typed in. */
 export interface Outcome<Db, Step> {
@@ -53,9 +54,20 @@ export interface Experiment<Db> {
   needs?: string;
 }
 
+export interface Setting {
+  key: string;
+  label: string;
+  options: number[];
+  standard: number;
+}
+
 export interface JourneyConfig<Db, Step extends StepBase<Db>> {
-  empty: () => Db;
+  empty: (settings?: Record<string, number>) => Db;
   run: (db: Db, command: string) => Run<Db, Step>;
+  /** The same without the steps, for running many commands again. */
+  apply: (db: Db, command: string) => Db;
+  /** What can be changed in the playground. */
+  settings?: Setting[];
   beats: Beat<Db, Step>[];
   /** Turn the last step of many commands into one calm summary step. */
   summarize: (last: Step, count: number) => Step;
@@ -80,6 +92,12 @@ export interface JourneyState<Db, Step> {
   answer: number | 'skipped' | null;
   /** Why the last command was rejected before it did anything. */
   rejected: string | null;
+  /** What was run in the playground so far. */
+  extra: string[];
+  /** Only those that differ from the standard. */
+  settings: Record<string, number>;
+  /** What a link says the guided chapters ran. */
+  base: string[] | null;
   past: JourneyState<Db, Step>[];
 }
 
@@ -93,6 +111,8 @@ export type JourneyAction =
   | { type: 'explore' }
   | { type: 'command'; command: string }
   | { type: 'bulk'; commands: string[] }
+  | { type: 'settings'; settings: Record<string, number> }
+  | { type: 'load'; shared: Shared | null }
   | { type: 'undo' };
 
 export const isLastStep = <Db, Step>(s: JourneyState<Db, Step>) => !s.run || s.at >= s.run.steps.length - 1;
@@ -110,10 +130,68 @@ export const outcomeOf = <Db, Step>(s: JourneyState<Db, Step>): Outcome<Db, Step
   commands: s.run?.commands ?? [],
 });
 
+/** Settings that exist, with values that are on offer. */
+const validSettings = (all: Setting[] = [], given: Record<string, number>) =>
+  Object.fromEntries(
+    all.flatMap((s) =>
+      Object.hasOwn(given, s.key) && given[s.key] !== s.standard && s.options.includes(given[s.key])
+        ? [[s.key, given[s.key]]]
+        : [],
+    ),
+  );
+
+/** The database as it is when a beat begins, or when the playground does. */
+function databaseAt<Db, Step extends StepBase<Db>>(
+  config: JourneyConfig<Db, Step>,
+  beat: number,
+  settings: Record<string, number> = {},
+): Db {
+  const { beats } = config;
+  let db = config.empty(settings);
+  for (const b of beats.slice(0, beat)) {
+    db = b.start?.() ?? db;
+    for (const c of b.commands ?? []) db = config.apply(db, c);
+  }
+  return beats[beat]?.start?.() ?? db;
+}
+
+/** Run everything again from the beginning. */
+function replay<Db, Step extends StepBase<Db>>(
+  config: JourneyConfig<Db, Step>,
+  { extra, settings, base }: Pick<JourneyState<Db, Step>, 'extra' | 'settings' | 'base'>,
+): Db {
+  const start = base
+    ? base.reduce(config.apply, config.empty(settings))
+    : databaseAt(config, config.beats.length, settings);
+  return extra.reduce(config.apply, start);
+}
+
+/** Start at the beginning, or where a link leads. Null stands for a link that cannot be read. */
 export function initialState<Db, Step extends StepBase<Db>>(
   config: JourneyConfig<Db, Step>,
+  shared?: Shared | null,
 ): JourneyState<Db, Step> {
+  if (shared !== undefined) {
+    const { commands, at, base } = shared ?? { commands: [], at: 0, base: null };
+    const settings = validSettings(config.settings, shared?.settings ?? {});
+    const from = {
+      ...initialState(config),
+      mode: 'explore' as const,
+      settings,
+      base: base ?? null,
+      extra: commands.slice(0, -1),
+      rejected: shared ? null : 'This link is not complete, so you start with the usual data.',
+    };
+    from.db = replay(config, from);
+    const last = commands.at(-1);
+    if (!last) return from;
+    const opened = createReducer(config)(from, { type: 'command', command: last });
+    return { ...opened, at: Math.min(at, Math.max(0, (opened.run?.steps.length ?? 0) - 1)) };
+  }
   return {
+    extra: [],
+    settings: {},
+    base: null,
     mode: 'guided',
     beat: 0,
     run: null,
@@ -153,15 +231,7 @@ export function createReducer<Db, Step extends StepBase<Db>>(config: JourneyConf
     ...changes,
     past: [...from.past, from],
   });
-  /** The database as it is when a beat begins. */
-  const dbAt = (beat: number) => {
-    let db = config.empty();
-    for (const b of beats.slice(0, beat)) {
-      db = b.start?.() ?? db;
-      for (const c of b.commands ?? []) db = config.run(db, c).db;
-    }
-    return beats[beat]?.start?.() ?? db;
-  };
+  const fresh = { extra: [], settings: {}, base: null };
 
   return function reducer(state: State, action: JourneyAction): State {
     const beat = beats[state.beat];
@@ -211,24 +281,38 @@ export function createReducer<Db, Step extends StepBase<Db>>(config: JourneyConf
           run: null,
           at: 0,
           answer: null,
-          db: dbAt(action.beat),
+          ...fresh,
+          db: databaseAt(config, action.beat),
         });
       case 'explore':
         return state.mode === 'explore'
           ? state
-          : push(state, { mode: 'explore', run: null, at: 0, answer: null, db: dbAt(beats.length) });
+          : push(state, {
+              mode: 'explore',
+              run: null,
+              at: 0,
+              answer: null,
+              ...fresh,
+              db: databaseAt(config, beats.length),
+            });
       case 'command': {
         const { run, end } = play(state.db, [action.command]);
         if (!run.steps.length) return { ...state, rejected: run.error };
-        return push(state, { run, db: end, at: 0 });
+        return push(state, { run, db: end, at: 0, extra: [...state.extra, action.command] });
       }
       case 'bulk': {
         const { run, end } = play(state.db, action.commands);
         const last = run.steps.at(-1);
         if (!last) return state;
         run.steps = [config.summarize(last, action.commands.length)];
-        return push(state, { run, db: end, at: 0 });
+        return push(state, { run, db: end, at: 0, extra: [...state.extra, ...action.commands] });
       }
+      case 'settings': {
+        const settings = validSettings(config.settings, action.settings);
+        return push(state, { settings, run: null, at: 0, db: replay(config, { ...state, settings }) });
+      }
+      case 'load':
+        return { ...initialState(config, action.shared), past: [...state.past, state] };
       case 'undo': {
         if (state.mode !== 'explore' || !state.run) return state;
         let to = state;

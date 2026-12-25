@@ -31,6 +31,8 @@ export type Slot = Tuple | { kind: 'redirect'; to: number } | { kind: 'unused' }
 
 export interface HeapPage {
   lsn: number;
+  /** In bytes. */
+  size: number;
   /** Set by VACUUM: every row here is visible to everyone. Any change to the page clears it. */
   allVisible?: boolean;
   slots: Slot[];
@@ -97,10 +99,38 @@ export interface Frame {
   usage: number;
   dirty: boolean;
 }
+/** The contents of a page as text, so that copies are cheap. `lsn` is the end of the last log record about it. */
+export interface PageImage {
+  readonly lsn: number;
+  readonly data: string;
+}
+/** Never changed once written. */
 export interface WalRecord {
-  lsn: number;
-  op: string;
-  info: string;
+  readonly lsn: number;
+  readonly op: string;
+  readonly info: string;
+  /** The pages as they are after this change, or null if they are gone. Real records are much more compact. */
+  readonly pages: Readonly<Record<string, PageImage | null>>;
+  /** All tables, columns and indexes, if this changed them. */
+  readonly catalog?: string;
+  readonly commits?: number;
+}
+/** What recovery starts from. */
+export interface Checkpoint {
+  readonly lsn: number;
+  readonly catalog: string;
+  readonly aborted: Readonly<Record<number, true>>;
+  readonly nextXid: number;
+  readonly running: readonly number[];
+}
+
+export interface Settings {
+  /** Bytes in a page. */
+  pageSize: number;
+  /** Entries that fit in one index page. */
+  keys: number;
+  /** Pages that fit in memory. */
+  frames: number;
 }
 
 /** Which transactions count as finished. Taken once, so that later commits do not change what a query sees. */
@@ -143,8 +173,12 @@ export interface PgDb {
   tables: Record<string, Table>;
   frames: (Frame | null)[];
   hand: number;
-  /** Page keys that have been written to a data file at least once. */
-  disk: Record<string, true>;
+  /** The data files. A page here can be older than the one in memory. */
+  disk: Record<string, PageImage>;
+  /** The last log record about each page. */
+  pageLsn: Record<string, number>;
+  checkpoint: Checkpoint;
+  settings: Settings;
   wal: WalRecord[];
   lsn: number;
   flushed: number;

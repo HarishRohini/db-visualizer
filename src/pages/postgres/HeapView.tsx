@@ -3,7 +3,6 @@ import {
   heapKey,
   isTuple,
   isVisible,
-  PAGE_SIZE,
   rowKey,
   viewOf,
   type PgDb,
@@ -65,8 +64,8 @@ export function HeapView({ db, table, before, step, detail, lit, onSelect, viewe
               <b>Page {p}</b>
               <small>
                 {detail
-                  ? `${free} of ${PAGE_SIZE} bytes free`
-                  : `${Math.round(100 - (free / PAGE_SIZE) * 100)}% full`}
+                  ? `${free} of ${page.size} bytes free`
+                  : `${Math.round(100 - (free / page.size) * 100)}% full`}
               </small>
               {page.allVisible && (detail || table.indexes.length > 1) && <small>all-visible</small>}
               {step?.probe && touched && !changed && (

@@ -1,6 +1,7 @@
 import {
   compareKeys,
   deadCount,
+  DEFAULTS,
   emptyDb,
   freeSpace,
   isVisible,
@@ -169,8 +170,14 @@ export const beats: Beat<PgDb, PgStep>[] = [
 ];
 
 export const config: JourneyConfig<PgDb, PgStep> = {
-  empty: emptyDb,
-  run,
+  empty: (settings) => emptyDb(settings),
+  run: (db, command) => run(db, command),
+  apply: (db, command) => run(db, command, { snapshots: false }).db,
+  settings: [
+    { key: 'pageSize', label: 'Bytes in a page', options: [256, 512, 1024], standard: DEFAULTS.pageSize },
+    { key: 'keys', label: 'Keys in an index block', options: [4, 8, 16], standard: DEFAULTS.keys },
+    { key: 'frames', label: 'Pages that fit in memory', options: [4, 8, 16], standard: DEFAULTS.frames },
+  ],
   beats,
   summarize: (last, count) => ({
     ...last,
@@ -191,6 +198,10 @@ export const config: JourneyConfig<PgDb, PgStep> = {
 
 /** Why a step matters, by step kind. */
 export const WHY: Record<string, string> = {
+  crash: 'This is why a commit writes to the log first. The data files alone would not be enough.',
+  'redo-start': 'More frequent checkpoints make recovery faster, and normal work a little slower.',
+  'redo-none': 'PostgreSQL only reads the log from the last checkpoint on.',
+  redo: 'Records are applied in order. The LSN on each page tells whether it already has a change.',
   'catalog-table': 'PostgreSQL describes its tables in tables. You can query pg_class yourself.',
   'catalog-columns': 'This is where the database looks to know that age is a number and name is text.',
   'create-heap': 'A table is just a file. The rows in it will be in no particular order.',
@@ -350,6 +361,11 @@ export const EXPERIMENTS: { group: string; items: Experiment<PgDb>[] }[] = [
     group: 'Try to break it',
     items: [
       {
+        label: 'Pull the plug',
+        needs: 'Everything is in the data files already. Change something first.',
+        command: (db) => (db.frames.some((f) => f?.dirty) ? 'CRASH' : null),
+      },
+      {
         label: 'Duplicate key',
         needs: needsUsers,
         command: users((ids) => `INSERT INTO users VALUES (${ids[0]}, 'Copy', 1)`),
@@ -395,6 +411,10 @@ export function summary(run: ActiveRun<PgDb, PgStep>, last: PgStep) {
   const dead = t ? plural(deadCount(db, t), 'dead version') : '';
   const text = () => {
     if (run.error) return `${run.error}.`;
+    if (did('crash'))
+      return did('redo')
+        ? `the data files were out of date, but the log had everything that was committed.${db.tables.users ? ` The users table is back with ${plural(liveRows(db, db.tables.users).length, 'row')}.` : ''}`
+        : 'the data files were already up to date, so there was nothing to do.';
     if (did('explain')) return 'nothing was run. This is only what the planner would do.';
     if (did('no-match')) return 'no row matched, so nothing changed.';
     if (did('index-build'))

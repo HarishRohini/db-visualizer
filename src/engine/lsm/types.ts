@@ -33,6 +33,8 @@ export interface LsmDb {
   level1: DataFile[];
   nextSeq: number;
   nextFile: number;
+  /** Documents that fit in memory before they become a file. */
+  memoryLimit: number;
 }
 
 export type LsmZone = 'Document' | 'Log' | 'Memory' | 'Files' | 'Answer';

@@ -1,4 +1,4 @@
-import { allFiles, current, emptyDb, run, type LsmDb, type LsmStep } from '../../engine/lsm';
+import { allFiles, current, emptyDb, MEMORY_LIMIT, run, type LsmDb, type LsmStep } from '../../engine/lsm';
 import type { ActiveRun, Beat, Experiment, JourneyConfig } from '../../player/state';
 
 /** The sample documents, by _id. They have different fields on purpose. */
@@ -183,8 +183,12 @@ function beats(docs: Documents): Beat<LsmDb, LsmStep>[] {
 }
 
 export const makeConfig = (docs: Documents): JourneyConfig<LsmDb, LsmStep> => ({
-  empty: emptyDb,
-  run,
+  empty: (settings) => emptyDb(settings),
+  run: (db, command) => run(db, command),
+  apply: (db, command) => run(db, command, { snapshots: false }).db,
+  settings: [
+    { key: 'memoryLimit', label: 'Documents that fit in memory', options: [2, 4, 8], standard: MEMORY_LIMIT },
+  ],
   beats: beats(docs),
   summarize: (last, count) => ({
     ...last,

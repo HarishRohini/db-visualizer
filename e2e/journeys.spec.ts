@@ -318,3 +318,41 @@ test('Sessions: a wait and a deadlock', async ({ page }) => {
   await button(page, 'Run').click();
   await expect(console_('B')).toContainText('no open transaction');
 });
+
+test('Pull the plug, change a setting, and share the result', async ({ page }) => {
+  await page.goto('/');
+  await button(page, 'Explore').click();
+  const shown = page.locator('main:not([hidden])');
+  await expect(button(page, 'Pull the plug')).toBeDisabled();
+  await page.getByLabel('Run any SQL').fill("INSERT INTO users VALUES (60, 'Joan', 30)");
+  await button(page, 'Run').click();
+  while (await page.getByTestId('next').filter({ visible: true }).count())
+    await page.getByTestId('next').filter({ visible: true }).click();
+  const rows = (await shown.locator('.pages .tuple .values').allTextContents()).sort();
+  expect(rows).toHaveLength(7);
+  await button(page, 'Pull the plug').click();
+  await expect(heading(page)).toHaveText('The power goes out');
+  await expect(shown.locator('.tile.dirty')).toHaveCount(0);
+  await expect(shown.locator('.pages .tuple')).toHaveCount(6);
+  while (await page.getByTestId('next').filter({ visible: true }).count())
+    await page.getByTestId('next').filter({ visible: true }).click();
+  expect((await shown.locator('.pages .tuple .values').allTextContents()).sort()).toEqual(rows);
+
+  await expect(shown.locator('.pages .page')).toHaveCount(2);
+  await shown.getByText('Settings', { exact: true }).click();
+  await shown.getByLabel('Bytes in a page').selectOption('1024');
+  await expect(shown.locator('.pages .page')).toHaveCount(1);
+
+  await button(page, 'By key').click();
+  await page.getByTestId('next').filter({ visible: true }).click();
+  const title = await heading(page).textContent();
+  await shown.getByText('Share', { exact: true }).click();
+  const link = (await shown.locator('.options pre').textContent())!;
+  expect(link).toContain('#postgres~');
+  const other = await page.context().newPage();
+  await other.goto(link);
+  await expect(heading(other)).toHaveText(title!);
+  await expect(other.locator('main:not([hidden]) .pages .page')).toHaveCount(1);
+  await other.goto('/#nosql~broken');
+  await expect(other.getByRole('alert')).toContainText('This link is not complete');
+});

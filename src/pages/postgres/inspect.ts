@@ -1,13 +1,4 @@
-import {
-  encodeRow,
-  formatLsn,
-  isTuple,
-  lower,
-  PAGE_SIZE,
-  TUPLE_HEADER,
-  upper,
-  type PgDb,
-} from '../../engine/postgres';
+import { encodeRow, formatLsn, isTuple, lower, TUPLE_HEADER, upper, type PgDb } from '../../engine/postgres';
 
 export type Selection = { type: 'row' | 'page'; key: string };
 export interface ByteField {
@@ -144,15 +135,15 @@ export function inspect(db: PgDb, { type, key }: Selection): Inspection {
       },
       {
         offset: 16,
-        bytes: littleEndian(PAGE_SIZE, 2),
+        bytes: littleEndian(heap.size, 2),
         field: 'pd_special',
         meaning: 'no special area in a table page',
       },
       {
         offset: 18,
-        bytes: littleEndian(PAGE_SIZE | 4, 2),
+        bytes: littleEndian(heap.size | 4, 2),
         field: 'pd_pagesize_version',
-        meaning: `${PAGE_SIZE} bytes, layout version 4`,
+        meaning: `${heap.size} bytes, layout version 4`,
       },
       { offset: 20, bytes: littleEndian(0, 4), field: 'pd_prune_xid', meaning: 'not tracked here' },
       ...heap.slots.map((s, i) => ({

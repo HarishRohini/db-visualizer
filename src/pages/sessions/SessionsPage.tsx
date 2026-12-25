@@ -8,6 +8,7 @@ export function SessionsPage({ active }: { active: boolean }) {
   return (
     <Journey<PgDb, PgStep>
       config={config}
+      address="sessions"
       active={active}
       theme="sessions"
       terms={POSTGRES_TERMS}

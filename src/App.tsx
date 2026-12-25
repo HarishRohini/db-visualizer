@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { route } from './player/link';
 import { NoSqlPage } from './pages/nosql/NoSqlPage';
 import { isProblemHash, ProblemsPage } from './pages/problems/ProblemsPage';
 import { RacePage } from './pages/race/RacePage';
@@ -15,7 +16,7 @@ const PAGES = {
 type PageId = keyof typeof PAGES;
 
 const fromHash = (): PageId => {
-  const id = location.hash.slice(1);
+  const { id } = route();
   return isProblemHash(id) ? 'problems' : Object.hasOwn(PAGES, id) ? (id as PageId) : 'postgres';
 };
 

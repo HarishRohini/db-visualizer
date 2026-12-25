@@ -13,13 +13,14 @@ import {
 } from './file';
 import type { DataFile, Entry, Fields, LsmDb, LsmFocus, LsmRun, LsmStep, LsmZone, Verdict } from './types';
 
-/** Documents that fit in memory before they become a file. */
+/** The usual size of memory. */
 export const MEMORY_LIMIT = 4;
 /** Level 0 files allowed before they are merged automatically. */
 export const LEVEL0_LIMIT = 3;
 const MERGED_FILE_SIZE = 6;
 
-export const emptyDb = (): LsmDb => ({
+export const emptyDb = ({ memoryLimit = MEMORY_LIMIT } = {}): LsmDb => ({
+  memoryLimit,
   memory: [],
   log: [],
   level0: [],
@@ -144,7 +145,7 @@ class Executor {
       } The ${fields ? 'insert' : 'delete'} is finished: the log keeps it safe, and memory makes it quick to find.`,
       { incoming, memory: [entry.seq] },
     );
-    if (db.memory.length >= MEMORY_LIMIT) this.flush();
+    if (db.memory.length >= db.memoryLimit) this.flush();
   }
 
   private flush() {
@@ -158,7 +159,7 @@ class Executor {
       'flush',
       'Files',
       `Memory becomes file ${file.id}`,
-      `${entries.length >= MEMORY_LIMIT ? 'Memory is full. ' : ''}The ${count(entries.length, 'document')} ${entries.length === 1 ? 'is' : 'are'} already sorted, so they go to disk in one pass as file ${file.id}, an SSTable. From now on this file never changes.`,
+      `${entries.length >= db.memoryLimit ? 'Memory is full. ' : ''}The ${count(entries.length, 'document')} ${entries.length === 1 ? 'is' : 'are'} already sorted, so they go to disk in one pass as file ${file.id}, an SSTable. From now on this file never changes.`,
       { files: [file.id], entries: entries.map((e) => entryKey(file.id, e.seq)) },
     );
     db.log = [];

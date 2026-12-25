@@ -2,6 +2,8 @@ import type {
   Address,
   Column,
   HeapPage,
+  Index,
+  PageImage,
   IndexEntry,
   Key,
   PgDb,
@@ -70,7 +72,7 @@ export function encodeRow(
 
 export const lower = (page: HeapPage) => PAGE_HEADER + SLOT_SIZE * page.slots.length;
 export const upper = (page: HeapPage) =>
-  Math.min(PAGE_SIZE, ...page.slots.filter(isTuple).map((t) => t.offset));
+  Math.min(page.size, ...page.slots.filter(isTuple).map((t) => t.offset));
 export const freeSpace = (page: HeapPage) => upper(page) - lower(page);
 export const fits = (page: HeapPage, size: number) =>
   freeSpace(page) >= size + (page.slots.some((s) => s.kind === 'unused') ? 0 : SLOT_SIZE);
@@ -161,3 +163,83 @@ export const heapKey = (table: string, page: number) => `${table}:${page}`;
 export const indexKey = (index: string, block: number) => `${index}:${block}`;
 export const rowKey = (table: string, page: number, slot: number) => `${table}:${page}:${slot}`;
 export const formatLsn = (n: number) => '0/' + n.toString(16).toUpperCase().padStart(8, '0');
+
+/* ---------- copies, for the data files and the log ---------- */
+
+/** A copy that can be changed freely. Log records and page images never change, so they are shared. */
+export function cloneDb(db: PgDb): PgDb {
+  const { wal, disk, checkpoint, ...rest } = db;
+  return { ...structuredClone(rest), wal: [...wal], disk: { ...disk }, checkpoint };
+}
+
+const split = (key: string): [file: string, page: number] => {
+  const at = key.lastIndexOf(':');
+  return [key.slice(0, at), Number(key.slice(at + 1))];
+};
+
+/** The contents of a page as it is in memory. */
+export function imageOf(db: PgDb, key: string): PageImage | null {
+  const [file, n] = split(key);
+  const lsn = db.pageLsn[key] ?? 0;
+  const table = Object.hasOwn(db.tables, file) ? db.tables[file] : undefined;
+  if (table) {
+    const page = table.heap[n];
+    return page ? { lsn, data: JSON.stringify({ slots: page.slots, allVisible: page.allVisible }) } : null;
+  }
+  const ix = Object.values(db.tables)
+    .flatMap((t) => t.indexes)
+    .find((x) => x.name === file);
+  const data = ix && (n === 0 ? { root: ix.root, lastBlock: ix.lastBlock } : ix.nodes[n]);
+  return data ? { lsn, data: JSON.stringify(data) } : null;
+}
+
+type Catalog = Pick<PgDb, 'classes' | 'attributes'> & {
+  tables: (Pick<Table, 'name' | 'cols'> & { indexes: Pick<Index, 'name' | 'cols' | 'unique'>[] })[];
+};
+export const catalogOf = ({ classes, attributes, tables }: Pick<PgDb, 'classes' | 'attributes' | 'tables'>) =>
+  JSON.stringify({
+    classes,
+    attributes,
+    tables: Object.values(tables).map((t) => ({
+      name: t.name,
+      cols: t.cols,
+      indexes: t.indexes.map(({ name, cols, unique }) => ({ name, cols, unique })),
+    })),
+  } satisfies Catalog);
+
+/** Put the tables together again from nothing but the catalog and the contents of pages. */
+export function assemble(catalog: string, pages: Record<string, PageImage>, pageSize: number) {
+  const { classes, attributes, tables }: Catalog = JSON.parse(catalog);
+  const files: Record<string, Record<number, PageImage>> = {};
+  for (const [key, image] of Object.entries(pages)) {
+    const [file, n] = split(key);
+    (files[file] ??= {})[n] = image;
+  }
+  const out: PgDb['tables'] = {};
+  for (const t of tables) {
+    const own = files[t.name] ?? {};
+    const length = Math.max(-1, ...Object.keys(own).map(Number)) + 1;
+    out[t.name] = {
+      name: t.name,
+      cols: t.cols,
+      heap: Array.from({ length }, (_, i) => ({
+        lsn: own[i]?.lsn ?? 0,
+        size: pageSize,
+        slots: [],
+        ...(own[i] && JSON.parse(own[i].data)),
+      })),
+      indexes: t.indexes.map((ix) => {
+        const { 0: meta, ...nodes } = files[ix.name] ?? {};
+        const { root = 0, lastBlock = 0 } = meta ? JSON.parse(meta.data) : {};
+        return {
+          ...ix,
+          root,
+          // The metapage is not written for every new block, but the length of the file tells.
+          lastBlock: Math.max(lastBlock, ...Object.keys(nodes).map(Number)),
+          nodes: Object.fromEntries(Object.entries(nodes).map(([n, image]) => [n, JSON.parse(image.data)])),
+        };
+      }),
+    };
+  }
+  return { classes, attributes, tables: out };
+}

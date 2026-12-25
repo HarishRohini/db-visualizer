@@ -8,6 +8,7 @@ export function PostgresPage({ active }: { active: boolean }) {
   return (
     <Journey<PgDb, PgStep>
       config={config}
+      address="postgres"
       active={active}
       theme="postgres"
       terms={POSTGRES_TERMS}

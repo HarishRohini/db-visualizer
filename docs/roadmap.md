@@ -1,6 +1,7 @@
 # Roadmap: from "how it works" to "why my query is slow"
 
-**Status:** milestone 1 is built. Milestone 2 is next.
+**Status:** all six milestones are built. The text below is the plan as it was written, so details can differ
+from the app; the [README](../README.md) describes what is there now.
 
 The app shows how a database stores and finds data. It does not yet show why a developer should care. This plan
 adds that, starting with problems people meet at work.

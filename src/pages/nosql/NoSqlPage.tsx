@@ -6,12 +6,16 @@ import { DocumentsScene, KeyValueScene } from './DocumentsScene';
 import { EXPERIMENTS, makeConfig, moreUsers, SAMPLES, summary, WHY, type Documents } from './journey';
 import { NoSqlScene } from './NoSqlScene';
 
+const STANDARD = makeConfig({ ...SAMPLES }).beats.flatMap((b) => b.commands ?? []);
+
 export function NoSqlPage({ active }: { active: boolean }) {
   const [docs, setDocs] = useState<Documents>({ ...SAMPLES });
   const config = useMemo(() => makeConfig(docs), [docs]);
   return (
     <Journey<LsmDb, LsmStep>
       config={config}
+      address="nosql"
+      standard={STANDARD}
       active={active}
       theme="nosql"
       terms={NOSQL_TERMS}

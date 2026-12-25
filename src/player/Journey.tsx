@@ -11,7 +11,10 @@ import {
   type Beat,
   type Experiment,
   type JourneyConfig,
+  type JourneyState,
 } from './state';
+import { CopyBox } from './CopyBox';
+import { decode, encode, route } from './link';
 import { QuestionBox, Verdict } from './Question';
 import { useFlights } from './useFlights';
 
@@ -29,6 +32,10 @@ export interface SceneProps<Db, Step> {
 
 interface Props<Db, Step extends StepBase<Db>> {
   config: JourneyConfig<Db, Step>;
+  /** The part of the address that leads to this page. */
+  address: string;
+  /** What the guided chapters run if nobody changed anything. */
+  standard?: string[];
   active: boolean;
   theme: string;
   terms: Record<string, string>;
@@ -44,14 +51,22 @@ interface Props<Db, Step extends StepBase<Db>> {
   scene: (props: SceneProps<Db, Step>) => ReactNode;
 }
 
+/** What a link to this page brings along: undefined if nothing, null if it cannot be read. */
+const sharedWith = (address: string) => {
+  const { id, data } = route();
+  return id === address && data !== null ? decode(data) : undefined;
+};
+// In the claude.ai artifact the page sits in a frame, and its own address leads nowhere.
+const canShare = window.top === window.self;
+
 const SPEEDS = [0.5, 1, 2];
 const sentence = (text: string) => text[0].toUpperCase() + text.slice(1);
 
 export function Journey<Db, Step extends StepBase<Db>>(props: Props<Db, Step>) {
-  const { config, active, terms, why, experiments, bulk } = props;
+  const { config, address, active, terms, why, experiments, bulk } = props;
   const { beats } = config;
   const reducer = useMemo(() => createReducer(config), [config]);
-  const [state, dispatch] = useReducer(reducer, config, initialState);
+  const [state, dispatch] = useReducer(reducer, config, (c) => initialState(c, sharedWith(address)));
   const [playing, setPlaying] = useState(false);
   const [speed, setSpeed] = useState(1);
   const id = useId();
@@ -77,6 +92,15 @@ export function Journey<Db, Step extends StepBase<Db>>(props: Props<Db, Step>) {
   const learned = finished && beat?.learned;
   const textFirst = mode === 'explore' || !!question || !!beat?.fold;
   const moved = state.past.length > 0;
+
+  useEffect(() => {
+    const onHash = () => {
+      const shared = sharedWith(address);
+      if (shared !== undefined) dispatch({ type: 'load', shared });
+    };
+    addEventListener('hashchange', onHash);
+    return () => removeEventListener('hashchange', onHash);
+  }, [address]);
 
   useFlights(scene, layer, state, speed);
 
@@ -266,6 +290,15 @@ export function Journey<Db, Step extends StepBase<Db>>(props: Props<Db, Step>) {
                     )}
                   </div>
                 </form>
+                {(config.settings || canShare) && (
+                  <PlaygroundOptions
+                    config={config}
+                    state={state}
+                    onChange={(settings) => act({ type: 'settings', settings })}
+                    address={address}
+                    standard={props.standard}
+                  />
+                )}
               </section>
             )}
 
@@ -415,6 +448,67 @@ function ResultTable({ cols, rows }: { cols: string[]; rows: (string | number | 
           )}
         </tbody>
       </table>
+    </div>
+  );
+}
+
+function PlaygroundOptions<Db, Step extends StepBase<Db>>({
+  config,
+  state,
+  onChange,
+  address,
+  standard,
+}: Pick<Props<Db, Step>, 'config' | 'address' | 'standard'> & {
+  state: JourneyState<Db, Step>;
+  onChange: (settings: Record<string, number>) => void;
+}) {
+  const [sharing, setSharing] = useState(false);
+  const { settings, extra, at } = state;
+  const link = () => {
+    const own = state.base ?? config.beats.flatMap((b) => b.commands ?? []);
+    const base = standard && JSON.stringify(own) !== JSON.stringify(standard) ? own : undefined;
+    const data = encode({ commands: extra, at, settings, base });
+    return data && `${location.href.split('#')[0]}#${address}~${data}`;
+  };
+  const url = sharing ? link() : null;
+  return (
+    <div className="options">
+      {config.settings && (
+        <details>
+          <summary>Settings</summary>
+          {config.settings.map((s) => (
+            <label key={s.key}>
+              {s.label}
+              <select
+                value={settings[s.key] ?? s.standard}
+                onChange={(e) => onChange({ ...settings, [s.key]: Number(e.target.value) })}
+              >
+                {s.options.map((n) => (
+                  <option key={n}>{n}</option>
+                ))}
+              </select>
+            </label>
+          ))}
+          <p className="note">
+            A change runs everything again from the start, so you can compare the pictures.
+          </p>
+        </details>
+      )}
+      {canShare && (
+        <details open={sharing} onToggle={(e) => setSharing(e.currentTarget.open)}>
+          <summary>Share</summary>
+          {url ? (
+            <>
+              <p className="note">This link opens the same data at the same step.</p>
+              <CopyBox text={url} />
+            </>
+          ) : (
+            sharing && (
+              <p className="note">There are too many commands for a link. Undo some of them first.</p>
+            )
+          )}
+        </details>
+      )}
     </div>
   );
 }

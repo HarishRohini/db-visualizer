@@ -1,4 +1,4 @@
-import { formatLsn, FRAMES, heapKey, indexKey, type PgDb, type PgStep } from '../../engine/postgres';
+import { formatLsn, heapKey, indexKey, type PgDb, type PgStep } from '../../engine/postgres';
 import { Zone } from '../../player/Zone';
 
 const OPS: Record<string, string> = {
@@ -49,10 +49,14 @@ export function Storage({
     ...t.indexes.flatMap((ix) => [0, ...Object.keys(ix.nodes).map(Number)].map((b) => indexKey(ix.name, b))),
   ]);
   const written = (key: string) => step?.kind === 'checkpoint-write' && step.pages.includes(key);
+  const recovering = !!step && (step.kind === 'crash' || step.kind.startsWith('redo'));
+  /** After a crash there is no newer copy in memory, but the log knows of one. */
+  const behindLog = (key: string) =>
+    recovering && db.wal.some((r) => (r.pages[key]?.lsn ?? 0) > (db.disk[key]?.lsn ?? 0));
   const covered = <p className="blank">Make your guess first.</p>;
   return (
     <div className="storage">
-      <Zone title="Memory" note={`Pages are read and changed here. There is room for ${FRAMES}.`}>
+      <Zone title="Memory" note={`Pages are read and changed here. There is room for ${db.frames.length}.`}>
         <div className="tiles">
           {db.frames.map((f, i) =>
             f ? (
@@ -76,14 +80,14 @@ export function Storage({
       <Zone
         title="Data files on disk"
         note={guessing ? undefined : 'Changed pages arrive here later, not at commit.'}
-        active={step?.zone === 'Disk' ? 'write' : null}
+        active={step?.zone === 'Disk' ? (recovering ? 'read' : 'write') : null}
       >
         {guessing ? (
           covered
         ) : (
           <div className="tiles">
             {keys.map((k) => {
-              const stale = db.frames.some((f) => f?.key === k && f.dirty);
+              const stale = db.frames.some((f) => f?.key === k && f.dirty) || behindLog(k);
               const there = db.disk[k];
               return (
                 <div
@@ -111,7 +115,7 @@ export function Storage({
               ? 'Newest first. Everything in it is safe.'
               : 'Newest first. The latest records reach the disk at commit.'
         }
-        active={step?.zone === 'Log' ? 'write' : null}
+        active={step?.zone === 'Log' ? (recovering ? 'read' : 'write') : null}
       >
         {guessing ? (
           covered

@@ -298,7 +298,8 @@ export const beats: Beat<PgDb, PgStep>[] = [
 const inPicture = (s: PgStep) => s.zone !== 'Index' && !s.kind.startsWith('plan-');
 
 export const config: JourneyConfig<PgDb, PgStep> = {
-  empty: emptyDb,
+  empty: () => emptyDb(),
+  apply: (db, command) => runInSession(db, command, { snapshots: false }).db,
   beats,
   run: (db, command) => {
     const r = runInSession(db, command);

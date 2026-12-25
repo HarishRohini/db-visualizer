@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { PgDb, PgStep } from '../../engine/postgres';
 import { Journey } from '../../player/Journey';
+import { route } from '../../player/link';
 import { POSTGRES_TERMS } from '../../player/terms';
 import { Zone } from '../../player/Zone';
 import { config, EXPERIMENTS, moreRows, summary, WHY } from '../postgres/journey';
@@ -9,7 +10,7 @@ import { Compare } from './Compare';
 import { PROBLEMS, type Problem } from './problems';
 
 export const isProblemHash = (id: string) => id === 'problems' || PROBLEMS.some((p) => p.id === id);
-const fromHash = () => PROBLEMS.find((p) => `#${p.id}` === location.hash) ?? null;
+const fromHash = () => PROBLEMS.find((p) => p.id === route().id) ?? null;
 
 export function ProblemsPage({ active }: { active: boolean }) {
   const [open, setOpen] = useState(fromHash);
@@ -17,7 +18,7 @@ export function ProblemsPage({ active }: { active: boolean }) {
   const [visited, setVisited] = useState<Problem[]>(open ? [open] : []);
   useEffect(() => {
     const onHash = () => {
-      if (!isProblemHash(location.hash.slice(1))) return;
+      if (!isProblemHash(route().id)) return;
       const problem = fromHash();
       setOpen(problem);
       if (problem) setVisited((v) => (v.includes(problem) ? v : [...v, problem]));
@@ -60,10 +61,11 @@ export function ProblemsPage({ active }: { active: boolean }) {
 }
 
 function ProblemJourney({ problem, active }: { problem: Problem; active: boolean }) {
-  const own = useMemo(() => ({ ...config, beats: problem.beats }), [problem]);
+  const own = useMemo(() => ({ ...config, beats: problem.beats, settings: undefined }), [problem]);
   return (
     <Journey<PgDb, PgStep>
       config={own}
+      address={problem.id}
       active={active}
       theme="problems"
       terms={POSTGRES_TERMS}

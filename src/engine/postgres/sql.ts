@@ -20,6 +20,7 @@ export type Statement =
   | { type: 'begin'; level: IsolationLevel | null }
   | { type: 'commit' }
   | { type: 'rollback' }
+  | { type: 'crash' }
   | { type: 'checkpoint' };
 
 type Token =
@@ -230,6 +231,7 @@ export function parse(sql: string): Statement {
     out = { type: 'begin', level };
   } else if (eat('commit')) out = { type: 'commit' };
   else if (eat('rollback')) out = { type: 'rollback' };
+  else if (eat('crash')) out = { type: 'crash' };
   else if (eat('checkpoint')) out = { type: 'checkpoint' };
   else
     fail(

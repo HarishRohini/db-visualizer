@@ -5,7 +5,11 @@ import {
   compareKeys,
   encodeRow,
   fits,
+  assemble,
+  catalogOf,
   chainOf,
+  cloneDb,
+  imageOf,
   followChain,
   horizon,
   isRemovable,
@@ -41,7 +45,9 @@ import type {
   PgZone,
   Plan,
   PlanLine,
+  PageImage,
   Session,
+  Settings,
   Slot,
   Snapshot,
   Table,
@@ -49,26 +55,31 @@ import type {
   Value,
 } from './types';
 
-/** Entries that fit in one index page. */
-export const MAX_KEYS = 4;
-/** Pages that fit in memory. */
-export const FRAMES = 8;
 const WAL_KEPT = 60;
+const START = 0x01a2b000;
 
-export const emptyDb = (): PgDb => ({
-  classes: [],
-  attributes: [],
-  tables: {},
-  frames: Array<Frame | null>(FRAMES).fill(null),
-  hand: 0,
-  disk: {},
-  wal: [],
-  lsn: 0x01a2b000,
-  flushed: 0x01a2b000,
-  nextXid: 740,
-  aborted: {},
-  sessions: {},
-});
+export const DEFAULTS: Settings = { pageSize: PAGE_SIZE, keys: 4, frames: 8 };
+export const MAX_KEYS = DEFAULTS.keys;
+
+export function emptyDb(settings: Partial<Settings> = {}): PgDb {
+  const all = { ...DEFAULTS, ...settings };
+  const nothing = { classes: [], attributes: [], tables: {} };
+  return {
+    ...nothing,
+    settings: all,
+    frames: Array<Frame | null>(all.frames).fill(null),
+    hand: 0,
+    disk: {},
+    pageLsn: {},
+    wal: [],
+    lsn: START,
+    flushed: START,
+    checkpoint: { lsn: START, catalog: catalogOf(nothing), aborted: {}, nextXid: 740, running: [] },
+    nextXid: 740,
+    aborted: {},
+    sessions: {},
+  };
+}
 
 function fail(message: string): never {
   throw new Error(message);
@@ -145,6 +156,9 @@ class Executor {
   private wrote: string[] = [];
   private removed = 0;
   private heapFetches = 0;
+  /** Pages changed since the last log record. */
+  private unlogged = new Set<string>();
+  private schemaChanged = false;
   /** The session this runs in, if it has a name. */
   private me: Session | null = null;
   private snapshot: Snapshot | undefined;
@@ -155,7 +169,7 @@ class Executor {
     private sql: string,
     private snapshots: boolean,
   ) {
-    this.db = structuredClone(base);
+    this.db = cloneDb(base);
   }
 
   execute(): PgRun {
@@ -192,6 +206,7 @@ class Executor {
     const { db } = this;
     const me = (db.sessions[name] ??= newSession(name));
     if (me.waiting) return rejected(`Session ${name} is waiting. It cannot run anything until that is over.`);
+    if (q.type === 'crash') return rejected('Pulling the plug is only possible on the PostgreSQL page.');
     if (
       ['create', 'create-index', 'drop-index'].includes(q.type) &&
       Object.values(db.sessions).some((s) => s.block !== 'none' || s.waiting)
@@ -277,7 +292,7 @@ class Executor {
     }
     // The reply belongs to the picture of the last step.
     const last = this.steps.at(-1);
-    if (last && this.snapshots) last.db = structuredClone(this.db);
+    if (last && this.snapshots) last.db = cloneDb(this.db);
     return { result, error };
   }
 
@@ -394,7 +409,7 @@ class Executor {
 
   /** Transactions get their number when they first change something. */
   private takeXid() {
-    if (this.xid && this.me) return;
+    if (this.xid) return;
     this.xid = this.db.nextXid++;
     if (!this.me) return;
     this.me.xid = this.xid;
@@ -526,6 +541,9 @@ class Executor {
       case 'rollback':
         this.endBlock(q.type === 'commit');
         return null;
+      case 'crash':
+        this.crash();
+        return null;
       case 'checkpoint':
         this.checkpoint();
         return null;
@@ -566,18 +584,34 @@ class Executor {
       wrote: [...this.wrote],
       buffers: [...new Set(this.buffers)],
       ...(this.me && { session: this.me.name }),
-      db: this.snapshots ? structuredClone(this.db) : this.db,
+      db: this.snapshots ? cloneDb(this.db) : this.db,
     });
     this.buffers = [];
   }
 
   /** Append a log record and return the position right after it. */
   private log(op: string, info: string, size = 64): number {
-    this.db.wal.push({ lsn: this.db.lsn, op, info });
-    if (this.db.wal.length > WAL_KEPT) this.db.wal.shift();
-    this.db.lsn += align(size, 8);
+    const { db } = this;
+    const at = db.lsn;
+    db.lsn += align(size, 8);
+    const pages: Record<string, PageImage | null> = {};
+    for (const key of this.unlogged) {
+      db.pageLsn[key] = db.lsn;
+      pages[key] = imageOf(db, key);
+    }
+    this.unlogged.clear();
+    db.wal.push({
+      lsn: at,
+      op,
+      info,
+      pages,
+      ...(this.schemaChanged && { catalog: catalogOf(db) }),
+      ...(op === 'Transaction/COMMIT' && { commits: this.xid }),
+    });
+    // Everything since the last checkpoint is needed for recovery.
+    while (db.wal.length > WAL_KEPT && db.wal[0].lsn < db.checkpoint.lsn) db.wal.shift();
     this.stats.wal++;
-    return this.db.lsn;
+    return db.lsn;
   }
 
   /** Bring a page into memory, pushing another one out if there is no room. */
@@ -600,7 +634,10 @@ class Executor {
         this.buffers.push(`${key} was read from disk`);
       }
     }
-    if (dirty) frame.dirty = true;
+    if (dirty) {
+      frame.dirty = true;
+      this.unlogged.add(key);
+    }
   }
 
   /** Clock sweep: go round, lowering usage counts, until a page has not been used lately. */
@@ -608,14 +645,16 @@ class Executor {
     const { db } = this;
     while (db.frames[db.hand]!.usage > 0) {
       db.frames[db.hand]!.usage--;
-      db.hand = (db.hand + 1) % FRAMES;
+      db.hand = (db.hand + 1) % db.frames.length;
     }
     const i = db.hand;
-    db.hand = (db.hand + 1) % FRAMES;
+    db.hand = (db.hand + 1) % db.frames.length;
     const victim = db.frames[i]!;
     if (victim.dirty) {
       db.flushed = db.lsn; // the log always reaches the disk before the page does
-      db.disk[victim.key] = true;
+      const image = imageOf(db, victim.key);
+      // Null if VACUUM has just taken the page out of the tree.
+      if (image) db.disk[victim.key] = image;
       this.wrote.push(victim.key);
       this.stats.writes++;
     }
@@ -679,8 +718,8 @@ class Executor {
 
   private rowSize(t: Table, values: Value[]): number {
     const { size } = encodeRow(t.cols, values);
-    if (size > PAGE_SIZE - PAGE_HEADER - SLOT_SIZE)
-      fail(`that row needs ${size} bytes and does not fit in a ${PAGE_SIZE}-byte page`);
+    if (size > this.db.settings.pageSize - PAGE_HEADER - SLOT_SIZE)
+      fail(`that row needs ${size} bytes and does not fit in a ${this.db.settings.pageSize}-byte page`);
     return size;
   }
 
@@ -701,6 +740,7 @@ class Executor {
     const { table: name, cols } = q;
     if (db.classes.some((c) => c.name === name)) fail(`relation "${name}" already exists`);
     this.xid = db.nextXid++;
+    this.schemaChanged = true;
     this.log('Heap/INSERT', 'pg_class, pg_attribute', 180);
     db.classes.push({ name, kind: 'table' });
     this.step(
@@ -780,6 +820,7 @@ class Executor {
     const ix: Index = { name, cols: q.cols, unique: false, nodes: {}, root: 0, lastBlock: 0 };
     t.indexes.push(ix);
     db.classes.push({ name, kind: 'index' });
+    this.schemaChanged = true;
     this.log('Heap/INSERT', 'pg_class, pg_index', 180);
     this.build(ix, this.entriesFor(t, ix));
     const blocks = [0, ...Object.keys(ix.nodes).map(Number)];
@@ -814,8 +855,8 @@ class Executor {
   private build(ix: Index, entries: IndexEntry[]) {
     if (!entries.length) return;
     let level: { block: number; sign: IndexEntry }[] = [];
-    for (let i = 0; i < entries.length; i += MAX_KEYS) {
-      const keys = entries.slice(i, i + MAX_KEYS);
+    for (let i = 0; i < entries.length; i += this.db.settings.keys) {
+      const keys = entries.slice(i, i + this.db.settings.keys);
       const block = this.newNode(ix, { leaf: true, keys, children: [], next: 0 });
       level.push({ block, sign: i ? separate(entries[i - 1], keys[0]) : keys[0] });
     }
@@ -825,7 +866,8 @@ class Executor {
       const above: typeof level = [];
       for (let i = 0; i < level.length;) {
         // Never leave a single child for the last block.
-        const take = level.length - i === MAX_KEYS + 2 ? MAX_KEYS : MAX_KEYS + 1;
+        const take =
+          level.length - i === this.db.settings.keys + 2 ? this.db.settings.keys : this.db.settings.keys + 1;
         const group = level.slice(i, i + take);
         const block = this.newNode(ix, {
           leaf: false,
@@ -848,6 +890,7 @@ class Executor {
     if (ix.unique) fail(`cannot drop index ${name}: the primary key of ${t.name} needs it`);
     this.table = t.name;
     this.xid = this.db.nextXid++;
+    this.schemaChanged = true;
     t.indexes = t.indexes.filter((x) => x !== ix);
     this.db.classes = this.db.classes.filter((c) => c.name !== name);
     this.forget([0, ...Object.keys(ix.nodes).map(Number)].map((b) => indexKey(name, b)));
@@ -904,14 +947,14 @@ class Executor {
     let page = t.heap.findIndex((p) => fits(p, size));
     const added = page < 0;
     if (added) {
-      page = t.heap.push({ lsn: 0, slots: [] }) - 1;
+      page = t.heap.push({ lsn: 0, size: this.db.settings.pageSize, slots: [] }) - 1;
       this.pin(heapKey(t.name, page), { dirty: true, isNew: true });
       this.step(
         'add-page',
         'Table',
         page === 0 ? 'Add the first page' : 'Add another page',
         page === 0
-          ? `The table file is empty, so page 0 is added: ${PAGE_SIZE} bytes, all of it free except for a small header.`
+          ? `The table file is empty, so page 0 is added: ${this.db.settings.pageSize} bytes, all of it free except for a small header.`
           : `No page has ${size + SLOT_SIZE} free bytes, so page ${page} is added to the end of the file.`,
         { pages: [heapKey(t.name, page)] },
       );
@@ -1064,7 +1107,7 @@ class Executor {
       const hot = sameKey && room;
       let target = room ? page : t.heap.findIndex((p) => fits(p, size));
       if (target < 0) {
-        target = t.heap.push({ lsn: 0, slots: [] }) - 1;
+        target = t.heap.push({ lsn: 0, size: this.db.settings.pageSize, slots: [] }) - 1;
         this.pin(heapKey(t.name, target), { dirty: true, isNew: true });
       }
       const to = this.place(t, target, values, size, { fromUpdate: true, ...(hot && { heapOnly: true }) });
@@ -1138,7 +1181,7 @@ class Executor {
     db.flushed = db.lsn;
     for (const f of dirty) {
       f.dirty = false;
-      db.disk[f.key] = true;
+      db.disk[f.key] = imageOf(db, f.key)!;
       this.wrote.push(f.key);
       this.stats.writes++;
     }
@@ -1151,12 +1194,128 @@ class Executor {
     );
     this.log('XLOG/CHECKPOINT_ONLINE', `redo ${formatLsn(db.lsn)}`, 112);
     db.flushed = db.lsn;
+    db.checkpoint = {
+      lsn: db.lsn,
+      catalog: catalogOf(db),
+      aborted: { ...db.aborted },
+      nextXid: db.nextXid,
+      running: Object.values(db.sessions).flatMap((s) => (s.xid ? [s.xid] : [])),
+    };
     this.step(
       'checkpoint-log',
       'Log',
       'Record the checkpoint',
       'After a crash, recovery can start replaying from here. Older log is no longer needed for recovery.',
     );
+  }
+
+  /* ---------- crash recovery ---------- */
+
+  /** Lose everything in memory. What comes back is made from the data files and the log only. */
+  private crash() {
+    const { db } = this;
+    const { checkpoint } = db;
+    const lost = db.frames.filter((f) => f?.dirty).length;
+    db.wal = db.wal.filter((r) => r.lsn < db.flushed);
+    db.lsn = db.flushed;
+    db.frames = db.frames.map(() => null);
+    db.hand = 0;
+    db.sessions = {};
+    const redo = db.wal.filter((r) => r.lsn >= checkpoint.lsn);
+    // Whatever has no commit record in the log did not happen.
+    const committed = new Set(redo.map((r) => r.commits));
+    db.aborted = { ...checkpoint.aborted };
+    const unsure = Array.from({ length: db.nextXid - checkpoint.nextXid }, (_, i) => checkpoint.nextXid + i);
+    for (const xid of [...checkpoint.running, ...unsure]) if (!committed.has(xid)) db.aborted[xid] = true;
+
+    let { catalog } = checkpoint;
+    const pages = { ...db.disk };
+    const rebuild = () => {
+      Object.assign(db, assemble(catalog, pages, db.settings.pageSize));
+      db.pageLsn = Object.fromEntries(Object.entries(pages).map(([k, p]) => [k, p.lsn]));
+    };
+    rebuild();
+    const torn = Object.values(db.tables)
+      .flatMap((t) => t.indexes)
+      .some((ix) =>
+        Object.values(ix.nodes).some((n) => [n.next, ...n.children].some((b) => b && !ix.nodes[b])),
+      );
+    this.step(
+      'crash',
+      'Disk',
+      'The power goes out',
+      `Memory is empty. ${lost ? `${lost} changed ${plural(lost, 'page was', 'pages were')} only there and ${plural(lost, 'is', 'are')} lost` : 'Every changed page had already been written, so nothing is lost'}. This is what the data files hold: the state of the last checkpoint, plus any page that was pushed out of memory since.${torn ? ' They do not even fit together: an index block points to a block that was never written.' : ''}`,
+    );
+    const first = `The log survived, because every commit wrote it to disk.`;
+    if (!redo.length) {
+      this.step(
+        'redo-none',
+        'Log',
+        'Nothing to replay',
+        `${first} It has no records after the last checkpoint, so the data files are complete.`,
+      );
+      return;
+    }
+    this.step(
+      'redo-start',
+      'Log',
+      'Open the log at the last checkpoint',
+      `${first} Everything before the last checkpoint is already in the data files. The ${redo.length} ${plural(redo.length, 'record')} after it ${plural(redo.length, 'has', 'have')} to be done again.`,
+    );
+
+    // One step for each transaction, up to a point.
+    const groups: { records: typeof redo; xid?: number }[] = [{ records: [] }];
+    for (const r of redo) {
+      groups.at(-1)!.records.push(r);
+      if (r.op.startsWith('Transaction/')) {
+        groups.at(-1)!.xid = r.commits;
+        groups.push({ records: [] });
+      }
+    }
+    if (!groups.at(-1)!.records.length) groups.pop();
+    const shown = 5;
+    if (groups.length > shown + 1) {
+      const rest = groups.splice(shown);
+      groups.push({ records: rest.flatMap((g) => g.records) });
+    }
+    groups.forEach((g, i) => {
+      const applied = new Set<string>();
+      const skipped = new Set<string>();
+      for (const r of g.records) {
+        catalog = r.catalog ?? catalog;
+        for (const [key, image] of Object.entries(r.pages)) {
+          if (!image) {
+            delete pages[key];
+            applied.delete(key);
+            db.frames = db.frames.map((f) => (f?.key === key ? null : f));
+          } else if (image.lsn > (pages[key]?.lsn ?? -1)) {
+            pages[key] = image;
+            applied.add(key);
+          } else skipped.add(key);
+        }
+      }
+      rebuild();
+      for (const key of applied) this.pin(key, { dirty: true, isNew: !db.disk[key] });
+      this.unlogged.clear();
+      const many = i === shown;
+      const n = g.records.length;
+      this.step(
+        'redo',
+        applied.size && [...applied].every((k) => !db.tables[k.slice(0, k.lastIndexOf(':'))])
+          ? 'Index'
+          : 'Table',
+        many ? 'Replay the rest' : g.xid ? `Replay transaction ${g.xid}` : 'Replay the next records',
+        `${n} ${plural(n, 'record')} ${plural(n, 'is', 'are')} read, oldest first. ${applied.size ? `${applied.size} ${plural(applied.size, 'page is', 'pages are')} brought up to date.` : 'No page has to change.'}${skipped.size ? ` ${skipped.size} already ${plural(skipped.size, 'has', 'have')} the change: the LSN on the page is newer than the record, so it is skipped.` : ''}`,
+        { pages: [...applied] },
+      );
+    });
+    this.step(
+      'recovered',
+      'Table',
+      'Everything that was committed is back',
+      'The tables and indexes are the same as before the crash. PostgreSQL now writes a checkpoint, so that it never has to replay this part of the log again.',
+    );
+    this.checkpoint();
   }
 
   /* ---------- finding rows ---------- */
@@ -1439,7 +1598,7 @@ class Executor {
     if (ix.unique) this.checkUnique(t, ix, key);
     const leaf = path.pop()!;
     const node = ix.nodes[leaf];
-    if (node.keys.length < MAX_KEYS) {
+    if (node.keys.length < this.db.settings.keys) {
       node.keys.push(entry);
       node.keys.sort(compareEntries);
       this.pin(at(leaf), { dirty: true });
@@ -1457,7 +1616,7 @@ class Executor {
       'leaf-full',
       'Index',
       'The leaf is full',
-      `Key ${shown} belongs in leaf block ${leaf}, which already holds ${MAX_KEYS} keys. It has to split.`,
+      `Key ${shown} belongs in leaf block ${leaf}, which already holds ${this.db.settings.keys} keys. It has to split.`,
       { index: ix.name, pages: [at(leaf)] },
     );
     const split = this.splitLeaf(ix, leaf, entry);
@@ -1470,7 +1629,7 @@ class Executor {
     node.keys.push(entry);
     node.keys.sort(compareEntries);
     const ascending = !node.next && node.keys.at(-1) === entry;
-    const cut = ascending ? MAX_KEYS : (MAX_KEYS + 1) >> 1;
+    const cut = ascending ? this.db.settings.keys : (this.db.settings.keys + 1) >> 1;
     const right = this.newNode(ix, {
       leaf: true,
       keys: node.keys.splice(cut),
@@ -1515,7 +1674,7 @@ class Executor {
     node.keys.splice(i, 0, separator);
     node.children.splice(i + 1, 0, right);
     this.pin(at(parent), { dirty: true });
-    if (node.keys.length <= MAX_KEYS) {
+    if (node.keys.length <= this.db.settings.keys) {
       this.log('Btree/INSERT_UPPER', `block ${parent}, separator ${showKey(separator.key)}`);
       this.step(
         'link-parent',
@@ -1526,7 +1685,7 @@ class Executor {
       );
       return;
     }
-    const middle = MAX_KEYS >> 1;
+    const middle = this.db.settings.keys >> 1;
     const up = node.keys[middle];
     const sibling = this.newNode(ix, {
       leaf: false,
@@ -1595,7 +1754,7 @@ class Executor {
       for (const s of unused) page.slots[s - 1] = { kind: 'unused' };
       for (const [s, to] of redirects) page.slots[s - 1] = { kind: 'redirect', to };
       while (page.slots.at(-1)?.kind === 'unused') page.slots.pop();
-      let offset = PAGE_SIZE;
+      let offset = this.db.settings.pageSize;
       for (const row of page.slots.filter(isTuple).sort((a, b) => b.offset - a.offset)) {
         offset -= row.size;
         row.offset = offset;
@@ -1623,6 +1782,12 @@ class Executor {
     if (!marked.length) return;
     for (const p of marked) {
       t.heap[p].allVisible = true;
+      const key = heapKey(t.name, p);
+      const frame = this.db.frames.find((f) => f?.key === key);
+      // The mark is also set on the page itself, so the page has to be written again.
+      if (frame) frame.dirty = true;
+      else this.pin(key, { dirty: true });
+      this.unlogged.add(key);
       this.log('Heap2/VISIBLE', `${t.name} page ${p}`);
     }
     this.step(
@@ -1711,11 +1876,16 @@ class Executor {
       );
       ix.nodes = { [block]: { leaf: true, keys: [], children: [], next: 0 } };
       ix.root = block;
+      for (const b of [0, block]) this.pin(indexKey(ix.name, b), { dirty: true });
       return;
     }
-    const left = Object.values(ix.nodes).find((n) => n.next === block);
-    if (left) left.next = ix.nodes[block].next;
+    const left = Object.keys(ix.nodes).find((id) => ix.nodes[Number(id)].next === block);
+    if (left) {
+      ix.nodes[Number(left)].next = ix.nodes[block].next;
+      this.pin(indexKey(ix.name, Number(left)), { dirty: true });
+    }
     delete ix.nodes[block];
+    this.pin(indexKey(ix.name, 0), { dirty: true });
     removed.push(block);
     if (lastChild) return this.unlink(ix, parentId, removed);
     const i = parent.children.indexOf(block);
@@ -1745,6 +1915,9 @@ class Executor {
   /** Drop pages that no longer exist from memory and disk. */
   private forget(keys: string[]) {
     this.db.frames = this.db.frames.map((f) => (f && keys.includes(f.key) ? null : f));
-    for (const k of keys) delete this.db.disk[k];
+    for (const k of keys) {
+      delete this.db.disk[k];
+      this.unlogged.add(k);
+    }
   }
 }

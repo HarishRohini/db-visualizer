@@ -29,11 +29,17 @@ const signFid = (index: string, e: IndexEntry) => `sign:${index}:${showKey(e.key
 function layout(t: Index) {
   const levels: number[][] = [];
   const w1 = keyWidth(t);
-  for (let first = t.root; first; first = t.nodes[first].children[0]) {
+  // Right after a crash, blocks can be missing or out of date, so only follow what is there.
+  const seen = new Set<number>();
+  for (let starts = [t.root]; starts.length;) {
     const level: number[] = [];
-    for (let b = first; b; b = t.nodes[b].next) level.push(b);
-    levels.push(level);
-    if (t.nodes[first].leaf) break;
+    for (const start of starts)
+      for (let b = start; t.nodes[b] && !seen.has(b); b = t.nodes[b].next) {
+        seen.add(b);
+        level.push(b);
+      }
+    if (level.length) levels.push(level);
+    starts = level.flatMap((b) => t.nodes[b].children);
   }
   const width = (b: number) => Math.max(1, t.nodes[b].keys.length) * w1;
   const at: Record<number, { x: number; y: number; w: number }> = {};
@@ -45,9 +51,11 @@ function layout(t: Index) {
       const node = t.nodes[b];
       const w = width(b);
       let x = leafX;
-      if (!node.leaf) {
-        const a = at[node.children[0]];
-        const z = at[node.children.at(-1)!];
+      const below = node.children.flatMap((c) => at[c] ?? []);
+      if (!node.leaf) x = edge + GAP.x;
+      if (below.length) {
+        const a = below[0];
+        const z = below.at(-1)!;
         x = Math.max(edge + GAP.x, (a.x + z.x + z.w) / 2 - w / 2);
       }
       at[b] = { x, y: TOP + depth * (KEY.h + GAP.y), w };
@@ -61,7 +69,7 @@ function layout(t: Index) {
     at,
     keyW: w1,
     width: right + 4,
-    height: TOP + (levels.length - 1) * (KEY.h + GAP.y) + KEY.h + 26,
+    height: TOP + Math.max(0, levels.length - 1) * (KEY.h + GAP.y) + KEY.h + 26,
   };
 }
 
@@ -108,7 +116,8 @@ export function TreeView({ index, before, step, rowFid, lit }: Props) {
           {blocks.flatMap((b) => {
             const node = index.nodes[b];
             const p = at[b];
-            const lines = node.children.map((c, i) => {
+            const lines = node.children.flatMap((c, i) => {
+              if (!at[c]) return [];
               const sx = p.x + i * keyW;
               const ex = at[c].x + at[c].w / 2;
               const sy = p.y + KEY.h;

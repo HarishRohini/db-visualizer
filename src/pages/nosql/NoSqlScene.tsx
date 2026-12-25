@@ -6,7 +6,6 @@ import {
   entryKey,
   firstKey,
   lastKey,
-  MEMORY_LIMIT,
   parseCommand,
   type DataFile,
   type Entry,
@@ -103,7 +102,7 @@ export function NoSqlScene({ step, db, before, beat, guessing }: SceneProps<LsmD
       <div className="stores">
         <Zone
           title="Memory"
-          note={`${guessing ? '' : 'Sorted by key. '}Room for ${MEMORY_LIMIT}.`}
+          note={`${guessing ? '' : 'Sorted by key. '}Room for ${db.memoryLimit}.`}
           filled
           active={active('Memory', wroteMemory)}
           extra={
@@ -123,7 +122,7 @@ export function NoSqlScene({ step, db, before, beat, guessing }: SceneProps<LsmD
                 tone={has(step?.memory, e.seq) ? (wroteMemory ? 'write' : 'read') : ''}
               />
             ))}
-            {Array.from({ length: Math.max(0, MEMORY_LIMIT - db.memory.length) }, (_, i) => (
+            {Array.from({ length: Math.max(0, db.memoryLimit - db.memory.length) }, (_, i) => (
               <div key={`free-${i}`} className="entry none">
                 free
               </div>
