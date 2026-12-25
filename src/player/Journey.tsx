@@ -329,7 +329,9 @@ export function Journey<Db, Step extends StepBase<Db>>(props: Props<Db, Step>) {
                   </>
                 )}
               </div>
-              {mode === 'explore' && finished && run?.result && <ResultTable {...run.result} />}
+              {mode === 'explore' && finished && run?.result && !run.result.inPicture && (
+                <ResultTable {...run.result} />
+              )}
             </section>
             {mode === 'explore' && (
               <details open className="experiments">

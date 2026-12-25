@@ -70,9 +70,11 @@ interface Props {
   before: Index | undefined;
   step: PgStep | null;
   rowFid: (e: IndexEntry) => string;
+  /** Blocks to point out. */
+  lit: string[];
 }
 
-export function TreeView({ index, before, step, rowFid }: Props) {
+export function TreeView({ index, before, step, rowFid, lit }: Props) {
   const scroller = useRef<HTMLDivElement>(null);
   const { blocks, at, keyW, width, height } = layout(index);
   const id = (b: number) => indexKey(index.name, b);
@@ -133,7 +135,11 @@ export function TreeView({ index, before, step, rowFid }: Props) {
                 ? 'new block'
                 : 'block';
           return (
-            <div key={b} className={`node ${s}`} style={{ left: p.x, top: p.y, width: p.w, height: KEY.h }}>
+            <div
+              key={b}
+              className={`node ${s} ${lit.includes(id(b)) ? 'lit' : ''}`}
+              style={{ left: p.x, top: p.y, width: p.w, height: KEY.h }}
+            >
               <span className="node-name">
                 {label}, {b}
                 {step?.probe && step.pages.includes(id(b)) && s === 'read' && (

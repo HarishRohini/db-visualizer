@@ -19,6 +19,8 @@ export interface ByteField {
 export interface Inspection {
   title: string;
   fields: ByteField[];
+  /** Shows the same in a real database. */
+  sql?: string;
 }
 
 const littleEndian = (n: number, size: number) =>
@@ -93,12 +95,13 @@ export function inspect(db: PgDb, { type, key }: Selection): Inspection {
           }
         : { offset: 23, bytes: [0], field: 'padding', meaning: 'alignment' },
     ];
+    const { fields: values, length } = encodeRow(table.cols, row.values);
     let end = TUPLE_HEADER;
     const pad = (to: number, meaning: string) => {
       if (to > end)
         fields.push({ offset: end, bytes: Array<number>(to - end).fill(0), field: 'padding', meaning });
     };
-    for (const f of encodeRow(table.cols, row.values).fields) {
+    for (const f of values) {
       pad(f.offset, 'an int starts on a multiple of 4');
       fields.push({
         offset: f.offset,
@@ -108,14 +111,16 @@ export function inspect(db: PgDb, { type, key }: Selection): Inspection {
       });
       end = f.offset + f.bytes.length;
     }
-    pad(row.size, 'rows end on a multiple of 8');
+    pad(row.size, 'not part of the row: the next one starts on a multiple of 8');
     return {
-      title: `Page ${page}, slot ${slot}: ${row.size} bytes, ${TUPLE_HEADER} of them bookkeeping`,
+      title: `Page ${page}, slot ${slot}: ${length} bytes, ${TUPLE_HEADER} of them bookkeeping`,
       fields,
+      sql: `SELECT * FROM heap_page_items(get_raw_page('${name}', ${page})) WHERE lp = ${slot};`,
     };
   }
   return {
     title: `The header of page ${page}, then its slots`,
+    sql: `SELECT * FROM page_header(get_raw_page('${name}', ${page}));\nSELECT lp, lp_off, lp_flags, lp_len FROM heap_page_items(get_raw_page('${name}', ${page}));`,
     fields: [
       {
         offset: 0,
@@ -153,12 +158,16 @@ export function inspect(db: PgDb, { type, key }: Selection): Inspection {
       ...heap.slots.map((s, i) => ({
         offset: 24 + 4 * i,
         bytes: littleEndian(
-          isTuple(s) ? s.offset + 0x8000 + s.size * 0x20000 : s.kind === 'redirect' ? s.to + 0x10000 : 0,
+          isTuple(s)
+            ? s.offset + 0x8000 + encodeRow(table.cols, s.values).length * 0x20000
+            : s.kind === 'redirect'
+              ? s.to + 0x10000
+              : 0,
           4,
         ),
         field: `slot ${i + 1}`,
         meaning: isTuple(s)
-          ? `row starts at byte ${s.offset}, ${s.size} bytes long`
+          ? `row starts at byte ${s.offset}, ${encodeRow(table.cols, s.values).length} bytes long`
           : s.kind === 'redirect'
             ? `redirects to slot ${s.to}`
             : 'unused, can be reused',

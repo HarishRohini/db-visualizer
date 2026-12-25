@@ -12,8 +12,10 @@ import type { SceneProps } from '../../player/Journey';
 import { Zone } from '../../player/Zone';
 import { Arrows } from './Arrows';
 import { Anatomy, CreateScene } from './CreateScene';
+import { CopyBox } from '../../player/CopyBox';
 import { HeapView, rowFid } from './HeapView';
 import { inspect, type Selection } from './inspect';
+import { PlanPanel } from './PlanPanel';
 import { Storage } from './Storage';
 import { TreeView } from './TreeView';
 
@@ -22,6 +24,8 @@ export function PostgresScene({ step, db, before, beat, guessing }: SceneProps<P
   const [detail, setDetail] = useState(false);
   const [selection, setSelection] = useState<Selection | null>(null);
   const [pickedIndex, setPickedIndex] = useState<string | null>(null);
+  const [showPlan, setShowPlan] = useState(false);
+  const [lit, setLit] = useState<string[]>([]);
   const [picked, setPicked] = useState<string | null>(null);
 
   if (beat?.id === 'create') return <CreateScene step={step} db={db} />;
@@ -42,10 +46,22 @@ export function PostgresScene({ step, db, before, beat, guessing }: SceneProps<P
   const changed = JSON.stringify(before.tables) !== JSON.stringify(db.tables);
   const active = (zone: string) => (step?.zone === zone ? (changed ? 'write' : 'read') : null);
 
+  const plan = !beat && step?.plan;
+  const planOpen = plan && (showPlan || step.kind.startsWith('explain'));
+
   return (
     <>
+      {planOpen && <PlanPanel lines={plan} onLight={setLit} />}
       <div className="picture">
-        <Tray step={step} commands={step || beat?.fold ? [] : (beat?.commands ?? [])} />
+        <Tray
+          plan={
+            plan && !step.kind.startsWith('explain')
+              ? { open: showPlan, toggle: () => setShowPlan(!showPlan) }
+              : null
+          }
+          step={step}
+          commands={step || beat?.fold ? [] : (beat?.commands ?? [])}
+        />
         <Zone
           title={
             !table
@@ -81,6 +97,7 @@ export function PostgresScene({ step, db, before, beat, guessing }: SceneProps<P
               before={old?.indexes.find((x) => x.name === index.name)}
               step={step}
               rowFid={fidOf}
+              lit={planOpen ? lit : []}
             />
           ) : (
             <p className="blank">
@@ -126,6 +143,7 @@ export function PostgresScene({ step, db, before, beat, guessing }: SceneProps<P
               before={old}
               step={step}
               detail={detail}
+              lit={planOpen ? lit : []}
               onSelect={setSelection}
             />
           )}
@@ -141,7 +159,15 @@ export function PostgresScene({ step, db, before, beat, guessing }: SceneProps<P
 const show = (values: Value[]) => values.map((v) => v ?? 'null').join(' · ');
 
 /** The rows on their way in. */
-function Tray({ step, commands }: { step: PgStep | null; commands: string[] }) {
+function Tray({
+  step,
+  commands,
+  plan,
+}: {
+  step: PgStep | null;
+  commands: string[];
+  plan: { open: boolean; toggle: () => void } | null;
+}) {
   const rows = step
     ? step.incoming
       ? [step.incoming]
@@ -159,12 +185,19 @@ function Tray({ step, commands }: { step: PgStep | null; commands: string[] }) {
         </span>
       ))}
       {!rows.length && <small>nothing right now</small>}
+      {plan && (
+        <span className="row end">
+          <button aria-expanded={plan.open} onClick={plan.toggle}>
+            {plan.open ? 'Hide plan' : 'Show plan'}
+          </button>
+        </span>
+      )}
     </div>
   );
 }
 
 function Bytes({ db, selection, onClose }: { db: PgDb; selection: Selection; onClose: () => void }) {
-  const { title, fields } = inspect(db, selection);
+  const { title, fields, sql } = inspect(db, selection);
   return (
     <Zone
       title="Exactly as stored"
@@ -197,6 +230,16 @@ function Bytes({ db, selection, onClose }: { db: PgDb; selection: Selection; onC
           </tbody>
         </table>
       </div>
+      {sql && (
+        <>
+          <h4 className="real">See this in your own database</h4>
+          <p className="note">
+            Real pages are 8,192 bytes, so offsets differ. Needs a superuser and{' '}
+            <code>CREATE EXTENSION pageinspect;</code>
+          </p>
+          <CopyBox text={sql} />
+        </>
+      )}
     </Zone>
   );
 }

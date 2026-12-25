@@ -22,10 +22,12 @@ interface Props {
   before: Table | undefined;
   step: PgStep | null;
   detail: boolean;
+  /** Pages to point out. */
+  lit: string[];
   onSelect: (s: Selection) => void;
 }
 
-export function HeapView({ db, table, before, step, detail, onSelect }: Props) {
+export function HeapView({ db, table, before, step, detail, lit, onSelect }: Props) {
   if (!table.heap.length) return <p className="blank">0 bytes. The file has no pages yet.</p>;
 
   /** Where a new row version came from: the version it replaces, or the statement. */
@@ -48,7 +50,10 @@ export function HeapView({ db, table, before, step, detail, onSelect }: Props) {
           .flatMap((s, i) => (isTuple(s) ? [{ row: s, slot: i + 1 }] : []))
           .sort((a, b) => a.row.offset - b.row.offset);
         return (
-          <article key={p} className={`page ${touched ? (changed ? 'write' : 'read') : ''}`}>
+          <article
+            key={p}
+            className={`page ${touched ? (changed ? 'write' : 'read') : ''} ${lit.includes(id) ? 'lit' : ''}`}
+          >
             <button className="page-head" onClick={() => onSelect({ type: 'page', key: id })}>
               <b>Page {p}</b>
               <small>

@@ -1,6 +1,6 @@
 import { compare, quote } from './page';
 import type { Condition } from './sql';
-import type { Index, IndexColumn, Key, Plan, Table, Value } from './types';
+import type { Index, IndexColumn, Key, Plan, PlanLine, Table, Value } from './types';
 
 export const columnText = (c: IndexColumn) => (c.lower ? `lower(${c.col})` : c.col);
 const sameColumn = (a: IndexColumn, b: IndexColumn) => a.col === b.col && !!a.lower === !!b.lower;
@@ -69,4 +69,48 @@ export function choosePlan(t: Table, conditions: Condition[], needed: string[] |
     };
   }
   return best ?? { node: 'Seq Scan', table: t.name, indexCond: [], filter: conditions };
+}
+
+/** What happened while a plan ran. */
+export interface Actual {
+  rows: number;
+  removed: number;
+  heapFetches: number;
+  hits: number;
+  reads: number;
+  writes: number;
+  /** Every page that was looked at, in order. */
+  looked: string[];
+}
+
+const typed = (v: Value) =>
+  typeof v === 'string' ? `${quote(v)}::text` : v !== null && v < 0 ? `'${v}'::integer` : String(v);
+function condition(list: Condition[]): string {
+  const parts = list.map((c) => `(${columnText(c)} ${c.op} ${typed(c.value)})`);
+  return parts.length > 1 ? `(${parts.join(' AND ')})` : parts[0];
+}
+
+/** Print a plan the way PostgreSQL does, without the costs and times that this engine does not have. */
+export function explain(plan: Plan, actual?: Actual): PlanLine[] {
+  const heap = actual?.looked.filter((k) => k.startsWith(`${plan.table}:`)) ?? [];
+  const index = actual?.looked.filter((k) => !heap.includes(k)) ?? [];
+  const all = actual?.looked ?? [];
+  const lines: PlanLine[] = [];
+  const add = (text: string, pages: string[]) => lines.push({ text, pages: [...new Set(pages)] });
+  add(
+    `${plan.node}${plan.index ? ` using ${plan.index}` : ''} on ${plan.table}${actual ? ` (actual rows=${actual.rows} loops=1)` : ''}`,
+    all,
+  );
+  if (plan.indexCond.length) add(`  Index Cond: ${condition(plan.indexCond)}`, index);
+  if (plan.filter.length) {
+    add(`  Filter: ${condition(plan.filter)}`, heap);
+    if (actual?.removed) add(`  Rows Removed by Filter: ${actual.removed}`, heap);
+  }
+  if (actual && plan.node === 'Index Only Scan') add(`  Heap Fetches: ${actual.heapFetches}`, heap);
+  if (actual) {
+    const { hits, reads, writes } = actual;
+    const counts = [hits && ` hit=${hits}`, reads && ` read=${reads}`, writes && ` written=${writes}`];
+    if (hits || reads) add(`  Buffers: shared${counts.filter(Boolean).join('')}`, all);
+  }
+  return lines;
 }

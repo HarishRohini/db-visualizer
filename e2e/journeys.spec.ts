@@ -246,3 +246,19 @@ test('Problem: SELECT * and an index-only scan', async ({ page }) => {
   await continueTo(page, 'Same rows, different work');
   await expect(page.locator('.metrics dd').filter({ visible: true })).toHaveText(['6', '0', '1', '0']);
 });
+
+test('a query plan lights up the pages it is about', async ({ page }) => {
+  await page.goto('/#postgres');
+  await button(page, 'Explore').click();
+  await button(page, 'By key').click();
+  await finish(page);
+  await button(page, 'Show plan').click();
+  await expect(page.locator('.plan button').first()).toContainText('Index Scan using users_pkey');
+  await page.locator('.plan button', { hasText: 'Buffers' }).focus();
+  await expect(page.locator('.node.lit')).toHaveCount(2);
+  await expect(page.locator('.page.lit')).toHaveCount(1);
+  await page.locator('.plan button', { hasText: 'Index Cond' }).focus();
+  await expect(page.locator('.page.lit')).toHaveCount(0);
+  await page.locator('.pages .tuple').first().click();
+  await expect(page.locator('.copy pre')).toContainText('heap_page_items');
+});

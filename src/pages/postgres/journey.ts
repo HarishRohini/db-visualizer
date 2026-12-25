@@ -197,6 +197,8 @@ export const WHY: Record<string, string> = {
   'create-index': 'A primary key is enforced by an index, so you always get one.',
   'plan-index': 'With an index, the database walks a few blocks of the tree instead of reading every row.',
   'plan-seq': 'Without a useful index there is only one way to be sure: look at every row.',
+  explain: 'Checking the plan first is safe, even for a query that would run for hours.',
+  'explain-analyze': 'Start with Buffers and Rows Removed by Filter: they show where the work goes.',
   descend:
     'Each level rules out most of the table. With real page sizes, three or four levels are enough for hundreds of millions of rows.',
   'index-read-table': 'Writes to the table have to wait meanwhile. CREATE INDEX CONCURRENTLY avoids that.',
@@ -271,6 +273,13 @@ export const EXPERIMENTS: { group: string; items: Experiment<PgDb>[] }[] = [
         label: 'By name',
         needs: needsUsers,
         command: users((_, t, db) => `SELECT * FROM users WHERE name = '${liveRows(db, t)[0][1]}'`),
+      },
+      {
+        label: 'Explain a query',
+        needs: needsUsers,
+        command: users(
+          (ids) => `EXPLAIN ANALYZE SELECT * FROM users WHERE id = ${ids[Math.floor(ids.length * 0.6)]}`,
+        ),
       },
       {
         label: 'A range',
@@ -386,6 +395,7 @@ export function summary(run: ActiveRun<PgDb, PgStep>, last: PgStep) {
   const dead = t ? plural(deadCount(db, t), 'dead version') : '';
   const text = () => {
     if (run.error) return `${run.error}.`;
+    if (did('explain')) return 'nothing was run. This is only what the planner would do.';
     if (did('no-match')) return 'no row matched, so nothing changed.';
     if (did('index-build'))
       return 'queries on this column can use the index now. In return, every new row needs one more entry.';
@@ -393,6 +403,8 @@ export function summary(run: ActiveRun<PgDb, PgStep>, last: PgStep) {
       return 'the rows are untouched, and writes have one index less to keep up to date.';
     if (did('index-only') && !did('fetch') && !did('fetch-dead'))
       return `the index alone had the answer. None of the ${t!.heap.length} table pages were read.`;
+    if (did('explain-analyze'))
+      return `the query looked at ${plural(stats.hits + stats.reads, 'page')}. Point at the Buffers line to see which.`;
     if (did('plan-index') && run.result)
       return `the index led to the answer through ${touched} of the ${total} pages and blocks. ${did('next-leaf') || run.result.rows.length > 1 ? 'A range costs more the more rows are in it, not the bigger the table is.' : 'If the table doubled, this would cost about the same.'}`;
     if (did('plan-seq') && run.result)

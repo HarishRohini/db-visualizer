@@ -1,4 +1,4 @@
-import type { QueryResult } from '../types';
+import type { QueryResult, RunOptions } from '../types';
 import {
   compare,
   compareEntries,
@@ -19,7 +19,7 @@ import {
   align,
   upper,
 } from './page';
-import { boundsOf, choosePlan, columnText, columnValue, conditionText, keyOf, test } from './plan';
+import { boundsOf, choosePlan, columnText, columnValue, conditionText, explain, keyOf, test } from './plan';
 import { parse, type Condition, type Statement } from './sql';
 import type {
   Address,
@@ -34,6 +34,7 @@ import type {
   PgStep,
   PgZone,
   Plan,
+  PlanLine,
   Slot,
   Table,
   Tuple,
@@ -83,8 +84,8 @@ const lowest = (key: Key): IndexEntry => ({ key, page: -1, slot: 0 });
 const childIndex = (n: IndexNode, e: IndexEntry) => n.keys.filter((k) => compareEntries(k, e) <= 0).length;
 
 /** Run one statement. `base` is never changed: every step holds its own snapshot. */
-export function run(base: PgDb, sql: string): PgRun {
-  return new Executor(base, sql).execute();
+export function run(base: PgDb, sql: string, options: RunOptions = {}): PgRun {
+  return new Executor(base, sql, options.snapshots !== false).execute();
 }
 
 class Executor {
@@ -96,10 +97,15 @@ class Executor {
   private table: string | null = null;
   private incoming: Value[] | undefined;
   private xid = 0;
+  /** Every page looked at, in order, and what became of the rows. */
+  private looked: string[] = [];
+  private removed = 0;
+  private heapFetches = 0;
 
   constructor(
     private base: PgDb,
     private sql: string,
+    private snapshots: boolean,
   ) {
     this.db = structuredClone(base);
   }
@@ -135,6 +141,8 @@ class Executor {
         return null;
       case 'select':
         return this.select(q);
+      case 'explain':
+        return this.explain(q);
       case 'update':
         this.update(q);
         return null;
@@ -155,7 +163,14 @@ class Executor {
 
   /* ---------- recording, log and buffers ---------- */
 
-  private step(kind: string, zone: PgZone, title: string, text: string, focus: PgFocus = {}, minor = false) {
+  private step(
+    kind: string,
+    zone: PgZone,
+    title: string,
+    text: string,
+    focus: PgFocus & { plan?: PlanLine[] } = {},
+    minor = false,
+  ) {
     focus.pages?.forEach((p) => this.visited.add(p));
     this.steps.push({
       kind,
@@ -171,7 +186,7 @@ class Executor {
       table: this.table,
       stats: { ...this.stats },
       buffers: [...new Set(this.buffers)],
-      db: structuredClone(this.db),
+      db: this.snapshots ? structuredClone(this.db) : this.db,
     });
     this.buffers = [];
   }
@@ -188,6 +203,7 @@ class Executor {
   /** Bring a page into memory, pushing another one out if there is no room. */
   private pin(key: string, { dirty = false, isNew = false } = {}) {
     const { db, stats } = this;
+    this.looked.push(key);
     let frame = db.frames.find((f) => f?.key === key);
     if (frame) {
       frame.usage = Math.min(5, frame.usage + 1);
@@ -556,30 +572,62 @@ class Executor {
     return slot;
   }
 
-  private select(q: Extract<Statement, { type: 'select' }>): QueryResult {
+  private select(q: Extract<Statement, { type: 'select' }>, printPlan = false): QueryResult {
     const t = this.getTable(q.table);
     const cols = (q.cols ?? t.cols.map((c) => c.name)).map((c) => this.column(t, c));
-    const hits = this.scan(
-      t,
-      q.where,
-      cols.map((i) => t.cols[i].name),
-    );
+    const plan = this.plan(t, q);
+    const hits = this.scan(t, plan);
+    const lines = explain(plan, {
+      rows: hits.length,
+      removed: this.removed,
+      heapFetches: this.heapFetches,
+      looked: this.looked,
+      ...this.stats,
+    });
+    const focus = {
+      index: plan.index,
+      plan: lines,
+      // Rows answered from an index alone were never looked at.
+      rows: hits.filter(([p]) => this.visited.has(heapKey(t.name, p))).map(([p, s]) => rowKey(t.name, p, s)),
+    };
+    if (printPlan) {
+      this.step(
+        'explain-analyze',
+        'Query',
+        'Print the plan with what happened',
+        'EXPLAIN ANALYZE really runs the query, throws the rows away and reports what it did. Point at a line of the plan to see its pages.',
+        focus,
+      );
+      return { cols: ['QUERY PLAN'], rows: lines.map((l) => [l.text]), inPicture: true };
+    }
     this.step(
       'result',
       'Query',
       'Return the result',
       `${hits.length} ${plural(hits.length, 'row')}. Nothing was changed, so there is no transaction number, no log record and nothing to flush.`,
-      {
-        // Rows answered from an index alone were never looked at.
-        rows: hits
-          .filter(([p]) => this.visited.has(heapKey(t.name, p)))
-          .map(([p, s]) => rowKey(t.name, p, s)),
-      },
+      focus,
     );
     return {
       cols: cols.map((i) => t.cols[i].name),
       rows: hits.map(([p, s]) => cols.map((i) => (t.heap[p].slots[s - 1] as Tuple).values[i])),
     };
+  }
+
+  private explain(q: Extract<Statement, { type: 'explain' }>): QueryResult {
+    if (q.analyze) return this.select(q.query, true);
+    const t = this.getTable(q.query.table);
+    this.table = t.name;
+    q.query.cols?.forEach((c) => this.column(t, c));
+    const plan = this.plan(t, q.query);
+    const lines = explain(plan);
+    this.step(
+      'explain',
+      'Query',
+      'Print the plan without running it',
+      'The planner decides how it would find the rows and stops there. No page is read. Add ANALYZE to run the query as well.',
+      { index: plan.index, plan: lines },
+    );
+    return { cols: ['QUERY PLAN'], rows: lines.map((l) => [l.text]), inPicture: true };
   }
 
   private update(q: Extract<Statement, { type: 'update' }>) {
@@ -601,7 +649,7 @@ class Executor {
         },
       };
     });
-    const hits = this.scan(t, q.where);
+    const hits = this.scan(t, this.plan(t, q));
     if (!hits.length) {
       this.step('no-match', 'Query', 'Nothing to update', 'No visible row matched.');
       return;
@@ -658,7 +706,7 @@ class Executor {
 
   private remove(q: Extract<Statement, { type: 'delete' }>) {
     const t = this.getTable(q.table);
-    const hits = this.scan(t, q.where);
+    const hits = this.scan(t, this.plan(t, q));
     if (!hits.length) {
       this.step('no-match', 'Query', 'Nothing to delete', 'No visible row matched.');
       return;
@@ -708,15 +756,19 @@ class Executor {
 
   /* ---------- finding rows ---------- */
 
-  /** Find rows. `needed` lists the columns a query returns, or is null when whole rows are needed. */
-  private scan(t: Table, where: Condition[], needed: string[] | null = null): Address[] {
-    const conditions = where.map((c) => {
+  /** Decide how to find the rows. Queries that return only some columns may not need the table. */
+  private plan(t: Table, q: { type: string; where: Condition[]; cols?: string[] | null }): Plan {
+    const conditions = q.where.map((c) => {
       const i = this.column(t, c.col);
       if (c.lower && t.cols[i].type !== 'text') fail('lower() needs a text column');
       return { ...c, value: this.checkValue(t, i, c.value, false) };
     });
-    const plan = choosePlan(t, conditions, needed);
-    return plan.index ? this.indexScan(t, plan) : this.seqScan(t, conditions, conditionText(conditions));
+    const needed = q.type === 'select' ? (q.cols ?? t.cols.map((c) => c.name)) : null;
+    return choosePlan(t, conditions, needed);
+  }
+
+  private scan(t: Table, plan: Plan): Address[] {
+    return plan.index ? this.indexScan(t, plan) : this.seqScan(t, plan.filter, conditionText(plan.filter));
   }
 
   private indexScan(t: Table, plan: Plan): Address[] {
@@ -815,6 +867,7 @@ class Executor {
         // The page of the previous row is still at hand, so it is not looked up again.
         if (e.page !== lastPage) this.pin(heapKey(t.name, e.page));
         lastPage = e.page;
+        if (only) this.heapFetches++;
         const ok = !!found.tuple && this.matches(t, plan.filter, found.tuple.values);
         const via =
           found.hops.length > 1
@@ -840,7 +893,8 @@ class Executor {
             focus,
           );
           out.push([found.page, found.slot]);
-        } else if (found.tuple)
+        } else if (found.tuple) {
+          this.removed++;
           this.step(
             'fetch-filter',
             'Table',
@@ -848,7 +902,7 @@ class Executor {
             `The row at (${e.page},${e.slot}) is visible, but ${rest} is not true for it. The index could not know that.`,
             focus,
           );
-        else
+        } else
           this.step(
             'fetch-dead',
             'Table',
@@ -886,6 +940,7 @@ class Executor {
       );
       const hits = live.filter((r) => this.matches(t, conditions, r.values));
       const dead = page.slots.filter((s) => isTuple(s) && !isVisible(this.db, s)).length;
+      this.removed += live.length - hits.length;
       this.step(
         'read-page',
         'Table',

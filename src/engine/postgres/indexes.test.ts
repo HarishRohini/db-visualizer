@@ -184,6 +184,50 @@ describe('choosing a plan', () => {
   });
 });
 
+describe('explain', () => {
+  const db = play(
+    people,
+    'create index on users (age, name)',
+    'vacuum',
+    'update users set age = 40 where id = 2',
+  );
+  it.each([
+    ['Seq Scan', "select * from users where name = 'Bob'"],
+    ['Index Scan', 'select * from users where age = 21'],
+    ['Index Only Scan', 'select name from users where age = 21'],
+  ])('%s: the numbers match the pages that light up', (node, sql) => {
+    const r = run(db, `explain analyze ${sql}`);
+    const last = r.steps.at(-1)!;
+    const plan = last.plan!;
+    expect(r.result!.rows.map(([l]) => l)).toEqual(plan.map((l) => l.text));
+    expect(plan[0].text).toBe(
+      `${node}${node === 'Seq Scan' ? '' : ' using users_age_name_idx'} on users (actual rows=${run(db, sql).result!.rows.length} loops=1)`,
+    );
+    const buffers = plan.at(-1)!;
+    const count = [...buffers.text.matchAll(/(?:hit|read)=(\d+)/g)].reduce((n, m) => n + Number(m[1]), 0);
+    expect(count).toBe(last.stats.hits + last.stats.reads);
+    // An index can lead back to a page it has already been to, and that counts again.
+    expect(buffers.pages.length).toBeLessThanOrEqual(count);
+    if (node === 'Seq Scan') expect(buffers.pages).toHaveLength(count);
+    expect([...buffers.pages].sort()).toEqual([...last.visited].sort());
+    const fetches = plan.find((l) => l.text.includes('Heap Fetches'));
+    if (fetches) expect(fetches.pages.every((k) => k.startsWith('users:'))).toBe(true);
+  });
+  it('without ANALYZE it reads nothing', () => {
+    const r = run(db, 'explain select * from users where id = 1');
+    expect(kinds(r)).toEqual(['explain']);
+    expect(r.steps[0].stats).toEqual({ hits: 0, reads: 0, writes: 0, wal: 0 });
+    expect(r.db).toEqual(db);
+  });
+  it('accepts the options people type', () => {
+    const lines = (o: string) => run(db, `explain ${o} select * from users`).result!.rows.length;
+    expect([lines('(analyze, buffers)'), lines('(analyze off)'), lines('(costs off, analyze true)')]).toEqual(
+      [2, 1, 2],
+    );
+    expect(run(db, 'explain delete from users').error).toMatch(/works with SELECT/);
+  });
+});
+
 const WHERE = [
   (n: number) => `id = ${n}`,
   (n: number) => `age = ${n % 9}`,
@@ -235,7 +279,7 @@ describe('random statements with indexes that come and go', () => {
       bare.tables.users.indexes = [];
       const same = (q: string) => {
         const rows = (d: PgDb) =>
-          run(d, q)
+          run(d, q, { snapshots: false })
             .result!.rows.map((x) => JSON.stringify(x))
             .sort();
         expect(rows(db), q).toEqual(rows(bare));

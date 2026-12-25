@@ -86,6 +86,12 @@ export interface Plan {
   filter: Condition[];
 }
 
+/** A line of EXPLAIN output, and the pages it is about. */
+export interface PlanLine {
+  text: string;
+  pages: string[];
+}
+
 export interface Frame {
   key: string;
   usage: number;
@@ -148,6 +154,8 @@ export interface PgStep extends StepBase<PgDb>, PgFocus {
   visited: string[];
   table: string | null;
   stats: PgStats;
+  /** On the last step of a query: how it was run. */
+  plan?: PlanLine[];
   buffers: string[];
 }
 export type PgRun = Run<PgDb, PgStep>;

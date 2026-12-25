@@ -32,7 +32,10 @@ export interface EncodedField {
 }
 
 /** Lay the values out as PostgreSQL would: ints aligned to 4, short text behind a one-byte header. */
-export function encodeRow(cols: Column[], values: Value[]): { fields: EncodedField[]; size: number } {
+export function encodeRow(
+  cols: Column[],
+  values: Value[],
+): { fields: EncodedField[]; length: number; size: number } {
   let at = TUPLE_HEADER;
   const fields: EncodedField[] = [];
   cols.forEach((col, i) => {
@@ -48,7 +51,8 @@ export function encodeRow(cols: Column[], values: Value[]): { fields: EncodedFie
       at += text.length + 1;
     }
   });
-  return { fields, size: align(at, 8) };
+  // PostgreSQL records the length as it is, but the next row starts on a multiple of 8.
+  return { fields, length: at, size: align(at, 8) };
 }
 
 export const lower = (page: HeapPage) => PAGE_HEADER + SLOT_SIZE * page.slots.length;

@@ -12,6 +12,7 @@ export type Statement =
   | { type: 'create-index'; name: string | null; table: string; cols: IndexColumn[] }
   | { type: 'drop-index'; name: string }
   | { type: 'insert'; table: string; cols: string[] | null; rows: Value[][] }
+  | { type: 'explain'; analyze: boolean; query: Extract<Statement, { type: 'select' }> }
   | { type: 'select'; table: string; cols: string[] | null; where: Condition[] }
   | { type: 'update'; table: string; set: Assignment[]; where: Condition[] }
   | { type: 'delete'; table: string; where: Condition[] }
@@ -157,6 +158,12 @@ export function parse(sql: string): Statement {
     return { col, from, delta: 0 };
   };
 
+  const select = () => {
+    const cols = eat('*') ? null : commaList(name);
+    need('from');
+    return { type: 'select' as const, cols, table: name(), where: where() };
+  };
+
   let out: Statement;
   if (eat('create')) {
     if (eat('index')) {
@@ -185,10 +192,20 @@ export function parse(sql: string): Statement {
     const cols = is('(') ? inParens(name) : null;
     need('values');
     out = { type: 'insert', table, cols, rows: commaList(() => inParens(value)) };
-  } else if (eat('select')) {
-    const cols = eat('*') ? null : commaList(name);
-    need('from');
-    out = { type: 'select', cols, table: name(), where: where() };
+  } else if (eat('select')) out = select();
+  else if (eat('explain')) {
+    let analyze = eat('analyze');
+    if (eat('(')) {
+      commaList(() => {
+        const option = name();
+        const off = is('off') || is('false');
+        if (!is(',') && !is(')')) i++;
+        if (option === 'analyze') analyze = !off;
+      });
+      need(')');
+    }
+    if (!eat('select')) fail('EXPLAIN works with SELECT here');
+    out = { type: 'explain', analyze, query: select() };
   } else if (eat('update')) {
     const table = name();
     need('set');
@@ -199,7 +216,9 @@ export function parse(sql: string): Statement {
   } else if (eat('vacuum')) out = { type: 'vacuum', table: peek() ? name() : null };
   else if (eat('checkpoint')) out = { type: 'checkpoint' };
   else
-    fail('try CREATE TABLE, CREATE INDEX, DROP INDEX, INSERT, SELECT, UPDATE, DELETE, VACUUM or CHECKPOINT');
+    fail(
+      'try CREATE TABLE, CREATE INDEX, DROP INDEX, INSERT, SELECT, EXPLAIN, UPDATE, DELETE, VACUUM or CHECKPOINT',
+    );
   if (i < tokens.length) fail(`did not expect ${show(peek())}`);
   return out;
 }

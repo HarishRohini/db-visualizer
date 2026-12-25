@@ -654,6 +654,69 @@ th {
 .node-name .probe {
   margin-left: 6px;
 }
+.node.lit,
+.page.lit {
+  outline: 4px solid var(--read);
+  box-shadow: 0 0 0 9px color-mix(in srgb, var(--read) 30%, transparent);
+}
+.plan {
+  display: grid;
+  overflow-x: auto;
+}
+.plan button {
+  justify-content: flex-start;
+  min-height: 34px;
+  padding: 3px 8px;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  font: 14px/1.4 var(--mono);
+  text-align: left;
+  white-space: pre;
+}
+.plan button.on {
+  background: var(--read);
+  color: var(--on-tone);
+}
+.zone details {
+  margin-top: 10px;
+  font-size: 14px;
+}
+.zone summary {
+  font-weight: 600;
+  cursor: pointer;
+}
+.how {
+  display: grid;
+  gap: 6px;
+  margin: 10px 0;
+}
+.how div {
+  display: grid;
+  grid-template-columns: 190px 1fr;
+  gap: 0 14px;
+}
+.how dt {
+  font: 13px/1.6 var(--mono);
+}
+.how dd {
+  margin: 0;
+}
+.copy {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+}
+.copy pre {
+  flex: 1;
+  padding: 10px 12px;
+  border: 1.5px solid var(--soft);
+  font: 14px/1.5 var(--mono);
+  overflow-x: auto;
+}
+h4.real {
+  margin-top: 18px;
+}
 .key {
   position: absolute;
   top: 0;
@@ -1306,6 +1369,9 @@ th {
   }
 }
 @media (max-width: 700px) {
+  .how div {
+    grid-template-columns: 1fr;
+  }
   .metrics dl > div {
     grid-template-columns: 92px minmax(0, 1fr);
   }

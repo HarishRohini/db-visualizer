@@ -5,7 +5,7 @@ import { CREATE_USERS } from '../postgres/journey';
 /** Run statements that must succeed. */
 export const apply = (db: PgDb, ...commands: string[]) =>
   commands.reduce((d, c) => {
-    const r = run(d, c);
+    const r = run(d, c, { snapshots: false });
     if (r.error) throw new Error(`${c}: ${r.error}`);
     return r.db;
   }, db);
@@ -14,7 +14,7 @@ export const apply = (db: PgDb, ...commands: string[]) =>
 export function cost(db: PgDb, commands: string[]) {
   const total = { looked: 0, read: 0, written: 0, log: 0, splits: 0 };
   for (const c of commands) {
-    const r = run(db, c);
+    const r = run(db, c, { snapshots: false });
     if (r.error) throw new Error(`${c}: ${r.error}`);
     const { stats } = r.steps.at(-1)!;
     total.looked += stats.hits + stats.reads;
@@ -87,7 +87,7 @@ export const people = once(() =>
     ),
   ),
 );
-export const lastRun = (db: PgDb, command: string) => run(db, command).steps.at(-1)!;
+export const lastRun = (db: PgDb, command: string) => run(db, command, { snapshots: false }).steps.at(-1)!;
 /** How many pages of the table itself a query looks at. */
 export const tablePages = (db: PgDb, command: string) =>
   lastRun(db, command).visited.filter((k) => k.startsWith('users:')).length;

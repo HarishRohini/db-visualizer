@@ -14,6 +14,8 @@ export interface StepBase<Db> {
 export interface QueryResult {
   cols: string[];
   rows: (string | number | null)[][];
+  /** The picture shows it already, so there is no need for a table of results. */
+  inPicture?: boolean;
 }
 
 export interface Run<Db, Step extends StepBase<Db>> {
@@ -25,4 +27,9 @@ export interface Run<Db, Step extends StepBase<Db>> {
   steps: Step[];
   result: QueryResult | null;
   error: string | null;
+}
+
+export interface RunOptions {
+  /** Turn off to run faster: every step then points at the final state instead of its own copy. */
+  snapshots?: boolean;
 }
