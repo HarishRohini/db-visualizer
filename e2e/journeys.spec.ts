@@ -1,0 +1,148 @@
+import { expect, test, type Locator, type Page } from '@playwright/test';
+
+const next = (page: Page) => page.getByTestId('next').filter({ visible: true });
+const heading = (page: Page) => page.locator('.guide h2').filter({ visible: true });
+const button = (page: Page, name: string): Locator => page.getByRole('button', { name, exact: true });
+
+async function continueTo(page: Page, title: string) {
+  for (let i = 0; i < 60 && (await heading(page).innerText()) !== title; i++) await next(page).click();
+  await expect(heading(page)).toHaveText(title);
+}
+async function finish(page: Page) {
+  while (await next(page).count()) await next(page).click();
+}
+
+test.beforeEach(({ page }) => {
+  page.on('pageerror', (e) => {
+    throw e;
+  });
+});
+test.afterEach(async ({ page }) => {
+  const overflow = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
+  expect(overflow, 'the page must not scroll sideways').toBeLessThanOrEqual(0);
+});
+
+test('PostgreSQL: from an empty database to exploring', async ({ page }) => {
+  await page.goto('/');
+  await expect(heading(page)).toHaveText('An empty database');
+  await expect(page.getByText('Empty. No files.')).toBeVisible();
+
+  await continueTo(page, 'Create the primary key index');
+  await expect(page.locator('.file')).toHaveCount(2);
+
+  await continueTo(page, 'What a page will look like');
+  await page.getByRole('button', { name: 'Page header' }).click();
+  await expect(page.locator('.about h4')).toHaveText('Page header');
+
+  await continueTo(page, 'The first row');
+  await continueTo(page, 'Create the root of the index');
+  await expect(page.locator('.pages .tuple')).toHaveText('30 · Grace · 45');
+  await expect(page.locator('.arrows .line')).toHaveCount(1);
+
+  await continueTo(page, 'Grow a new root');
+  await expect(page.locator('.node')).toHaveCount(3);
+
+  await continueTo(page, 'Where is the data right now?');
+  await continueTo(page, 'It is all yours');
+  await expect(page.locator('.pages .page')).toHaveCount(2);
+});
+
+test('PostgreSQL: run SQL, step back and undo', async ({ page }) => {
+  await page.goto('/#postgres');
+  await page.getByRole('button', { name: 'Explore', exact: true }).click();
+  const input = page.getByLabel('Run any SQL');
+
+  await input.fill('SELEC 1');
+  await button(page, 'Run').click();
+  await expect(page.getByRole('alert')).toBeVisible();
+
+  await input.fill('SELECT name FROM users WHERE id = 25');
+  await input.press('Enter');
+  await finish(page);
+  await expect(page.locator('.result td')).toHaveText('Noor');
+
+  await button(page, 'Update, page is full').click();
+  await finish(page);
+  await expect(page.locator('.pages .dead')).toHaveCount(1);
+  await button(page, 'Undo').click();
+  await expect(page.locator('.pages .dead')).toHaveCount(0);
+
+  await page.locator('.pages .tuple').first().click();
+  await expect(page.getByRole('cell', { name: 't_xmin' })).toBeVisible();
+
+  const last = await heading(page).innerText();
+  await button(page, 'Back').click();
+  await expect(heading(page)).not.toHaveText(last);
+});
+
+test('NoSQL: from an empty store to exploring, with an edited document', async ({ page }) => {
+  await page.goto('/#nosql');
+  await expect(heading(page)).toHaveText('An empty store');
+  await next(page).click();
+
+  const grace = page.getByLabel('found by user:03');
+  await grace.fill('{"_id": "user:99"}');
+  await expect(page.getByText(/keep "_id": "user:03"/)).toBeVisible();
+  await grace.fill('{"_id": "user:03", "name": "Grace", "city": "Paris"}');
+
+  await continueTo(page, 'From document to key and value');
+  await expect(page.locator('.half code')).toHaveText('{"name":"Grace","city":"Paris"}');
+
+  await continueTo(page, 'One document, two places');
+  await continueTo(page, 'Slide a copy into memory, in key order');
+  await expect(page.locator('.stores .entry', { hasText: 'Paris' })).toHaveCount(2);
+  await expect(page.getByText('Files on disk')).toBeHidden();
+
+  await continueTo(page, 'Memory becomes file 1');
+  await expect(page.locator('.data-file .entry')).toHaveCount(4);
+
+  await continueTo(page, 'Skip file 2: its filter says no');
+  await expect(page.locator('.bits .ring')).toHaveCount(2);
+
+  await continueTo(page, 'Write merged files and drop the old ones');
+  await expect(page.locator('.data-file .entry b')).toHaveText([
+    'user:01',
+    'user:02',
+    'user:03',
+    'user:05',
+    'user:07',
+  ]);
+  await continueTo(page, 'It is all yours');
+});
+
+test('NoSQL: memory survives a crash, and pages keep their place', async ({ page }) => {
+  await page.goto('/#nosql');
+  await button(page, 'Explore').click();
+  await button(page, 'Insert a new user').click();
+  await finish(page);
+  await button(page, 'Pull the plug').click();
+  await expect(page.locator('.stores .entry:not(.none)')).toHaveCount(1);
+  await finish(page);
+  await expect(page.locator('.stores .entry:not(.none)')).toHaveCount(2);
+
+  await page.getByRole('link', { name: 'PostgreSQL' }).click();
+  await expect(heading(page)).toHaveText('An empty database');
+  await page.getByRole('link', { name: 'NoSQL' }).click();
+  await expect(heading(page)).toHaveText('Restart and replay the log');
+});
+
+test('Play runs to the end of a statement and stops', async ({ page }) => {
+  await page.goto('/');
+  await next(page).click();
+  await page.getByLabel('Speed').filter({ visible: true }).selectOption('2');
+  await page.clock.install();
+  await button(page, 'Play').click();
+  for (let i = 0; i < 6; i++) await page.clock.runFor(6000);
+  await expect(heading(page)).toHaveText('Commit');
+  await expect(button(page, 'Continue')).toBeVisible();
+});
+
+test('the summary is in view after clicking through quickly', async ({ page }) => {
+  await page.goto('/#nosql');
+  await button(page, 'Explore').click();
+  await button(page, 'Add 20 users').click();
+  await button(page, 'A range').click();
+  await finish(page);
+  await expect(heading(page)).toHaveText('Put them together, newest wins');
+  await expect(heading(page)).toBeInViewport();
+});

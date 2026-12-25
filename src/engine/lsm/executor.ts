@@ -243,7 +243,7 @@ class Executor {
       'Answer',
       found ? 'Return the document' : 'Not found',
       found
-        ? `${key} is ${documentText(hit)}.`
+        ? `The document is ${documentText(hit)}`
         : hit
           ? `${key} was deleted.`
           : `${key} is nowhere. Proving that means ruling out every file, which is why the filters matter so much.`,

@@ -1,0 +1,158 @@
+import { useLayoutEffect, useRef } from 'react';
+import { compareEntries, indexKey, type IndexEntry, type PgStep, type Table } from '../../engine/postgres';
+
+const KEY = { w: 50, h: 34 };
+const GAP = { x: 30, y: 62 };
+const TOP = 26;
+
+export const entryFid = (table: string, e: IndexEntry) => `key:${table}:${e.key}:${e.page}:${e.slot}`;
+const signFid = (table: string, e: IndexEntry) => `sign:${table}:${e.key}:${e.page}:${e.slot}`;
+
+/** Position every block: leaves side by side, parents centred above their children. */
+function layout(t: Table) {
+  const levels: number[][] = [];
+  for (let first = t.root; first; first = t.nodes[first].children[0]) {
+    const level: number[] = [];
+    for (let b = first; b; b = t.nodes[b].next) level.push(b);
+    levels.push(level);
+    if (t.nodes[first].leaf) break;
+  }
+  const width = (b: number) => Math.max(1, t.nodes[b].keys.length) * KEY.w;
+  const at: Record<number, { x: number; y: number; w: number }> = {};
+  let right = 0;
+  let leafX = 4;
+  for (let depth = levels.length - 1; depth >= 0; depth--) {
+    let edge = 4 - GAP.x;
+    for (const b of levels[depth]) {
+      const node = t.nodes[b];
+      const w = width(b);
+      let x = leafX;
+      if (!node.leaf) {
+        const a = at[node.children[0]];
+        const z = at[node.children.at(-1)!];
+        x = Math.max(edge + GAP.x, (a.x + z.x + z.w) / 2 - w / 2);
+      }
+      at[b] = { x, y: TOP + depth * (KEY.h + GAP.y), w };
+      edge = x + w;
+      if (node.leaf) leafX = edge + GAP.x;
+      right = Math.max(right, edge);
+    }
+  }
+  return {
+    blocks: levels.flat(),
+    at,
+    width: right + 4,
+    height: TOP + (levels.length - 1) * (KEY.h + GAP.y) + KEY.h + 26,
+  };
+}
+
+interface Props {
+  table: Table;
+  before: Table | undefined;
+  step: PgStep | null;
+  rowFid: (e: IndexEntry) => string;
+}
+
+export function TreeView({ table, before, step, rowFid }: Props) {
+  const scroller = useRef<HTMLDivElement>(null);
+  const { blocks, at, width, height } = layout(table);
+  const id = (b: number) => indexKey(table.name, b);
+  const visited = (b: number) => !!step?.visited.includes(id(b));
+  const state = (b: number) => {
+    if (!step?.pages.includes(id(b))) return visited(b) ? 'seen' : '';
+    return JSON.stringify(before?.nodes[b]) === JSON.stringify(table.nodes[b]) ? 'read' : 'write';
+  };
+  const focus = blocks.find((b) => step?.pages.includes(id(b)));
+
+  useLayoutEffect(() => {
+    const el = scroller.current;
+    if (el && focus !== undefined && el.scrollWidth > el.clientWidth) {
+      const { x, w } = at[focus];
+      el.scrollLeft = x + w / 2 - el.clientWidth / 2;
+    }
+  });
+
+  return (
+    <div className="scroll" ref={scroller}>
+      <div className="tree" style={{ width, height }}>
+        <svg width={width} height={height} aria-hidden="true">
+          {blocks.flatMap((b) => {
+            const node = table.nodes[b];
+            const p = at[b];
+            const lines = node.children.map((c, i) => {
+              const sx = p.x + i * KEY.w;
+              const ex = at[c].x + at[c].w / 2;
+              const sy = p.y + KEY.h;
+              const ey = at[c].y - 20;
+              return (
+                <path
+                  key={`${b}-${c}`}
+                  className={visited(b) && visited(c) ? 'path' : ''}
+                  d={`M${sx} ${sy}C${sx} ${sy + 26} ${ex} ${ey - 26} ${ex} ${ey}`}
+                />
+              );
+            });
+            if (node.next && at[node.next]) {
+              const y = p.y + KEY.h / 2;
+              lines.push(
+                <path key={`${b}-next`} d={`M${p.x + p.w + 2} ${y}H${at[node.next].x - 5}m-6 -4l6 4l-6 4`} />,
+              );
+            }
+            return lines;
+          })}
+        </svg>
+        {blocks.map((b) => {
+          const node = table.nodes[b];
+          const p = at[b];
+          const s = state(b);
+          const label =
+            b === table.root
+              ? node.leaf
+                ? 'root and leaf'
+                : 'root'
+              : s === 'write' && !before?.nodes[b]
+                ? 'new block'
+                : 'block';
+          return (
+            <div key={b} className={`node ${s}`} style={{ left: p.x, top: p.y, width: p.w, height: KEY.h }}>
+              <span className="node-name">
+                {label}, {b}
+                {step?.probe && step.pages.includes(id(b)) && s === 'read' && (
+                  <span className="probe" data-fid="probe" data-from="tray">
+                    {step.probe}
+                  </span>
+                )}
+              </span>
+              {node.keys.map((k, i) => {
+                const isEntry = !!step?.entry && node.leaf && compareEntries(step.entry, k) === 0;
+                const hit = isEntry || (node.leaf && step?.key === k.key && step.pages.includes(id(b)));
+                const tone = hit ? (s === 'write' ? 'hit-write' : 'hit-read') : '';
+                return (
+                  <span
+                    key={`${k.key}:${k.page}:${k.slot}`}
+                    className={`key ${tone}`}
+                    style={{ left: i * KEY.w, width: KEY.w, height: KEY.h }}
+                    data-fid={node.leaf ? entryFid(table.name, k) : signFid(table.name, k)}
+                    data-from={node.leaf ? rowFid(k) : entryFid(table.name, k)}
+                    data-entry={isEntry ? '' : undefined}
+                  >
+                    {k.key}
+                  </span>
+                );
+              })}
+              {!node.keys.length && (
+                <span className="key empty" style={{ left: 0, width: KEY.w, height: KEY.h }} />
+              )}
+              {node.leaf &&
+                node.keys.map((k, i) => (
+                  <span key={i} className="address" style={{ left: i * KEY.w, width: KEY.w, top: KEY.h }}>
+                    {k.page},{k.slot}
+                  </span>
+                ))}
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
