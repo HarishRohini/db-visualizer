@@ -199,6 +199,12 @@ export const WHY: Record<string, string> = {
   'plan-seq': 'Without a useful index there is only one way to be sure: look at every row.',
   descend:
     'Each level rules out most of the table. With real page sizes, three or four levels are enough for hundreds of millions of rows.',
+  'index-read-table': 'Writes to the table have to wait meanwhile. CREATE INDEX CONCURRENTLY avoids that.',
+  'index-build': 'From now on every insert, and most updates, have to add to this index too.',
+  'drop-index': 'An index that no query uses still costs something on every write.',
+  'index-only': 'This is why selecting only the columns you need can be so much faster.',
+  'fetch-filter': 'The more rows are fetched and thrown away, the more an index on both columns would help.',
+  'vacuum-visible': 'Without VACUUM, index-only scans slowly turn back into ordinary index scans.',
   'read-leaf': 'The leaf has the address of the row, not the row. The table still has to be visited.',
   'next-leaf': 'Leaves are sorted and linked, so a range can be read straight across.',
   fetch:
@@ -247,6 +253,8 @@ const updateWhere = (ok: (free: number) => boolean) =>
     const row = page?.slots.find((s) => isVisible(db, s)) as Tuple | undefined;
     return row ? `UPDATE users SET age = age + 1 WHERE id = ${row.values[0]}` : null;
   });
+const missing = (name: string, command: string) =>
+  users((_, t) => (t.indexes.some((x) => x.name === name) ? null : command));
 const NAMES = ['Radia', 'Alan', 'Joan', 'Dennis', 'Karen', 'Don', 'Mary', 'Hedy', 'Tony', 'Pat'];
 const needsUsers = 'Needs rows in the users table.';
 
@@ -271,6 +279,34 @@ export const EXPERIMENTS: { group: string; items: Experiment<PgDb>[] }[] = [
           (ids) =>
             `SELECT id, name FROM users WHERE id BETWEEN ${ids[1] ?? ids[0]} AND ${ids[Math.min(5, ids.length - 1)]}`,
         ),
+      },
+    ],
+  },
+  {
+    group: 'Indexes',
+    items: [
+      {
+        label: 'Index on name',
+        needs: 'There is one already.',
+        command: missing('users_name_idx', 'CREATE INDEX ON users (name)'),
+      },
+      {
+        label: 'Index on age and name',
+        needs: 'There is one already.',
+        command: missing('users_age_name_idx', 'CREATE INDEX ON users (age, name)'),
+      },
+      {
+        label: 'Names for one age',
+        needs: needsUsers,
+        command: users((_, t, db) => `SELECT name FROM users WHERE age = ${liveRows(db, t)[0][2]}`),
+      },
+      {
+        label: 'Drop an index',
+        needs: 'Only the primary key is left, and that has to stay.',
+        command: (db) => {
+          const ix = db.tables.users?.indexes.findLast((x) => !x.unique);
+          return ix ? `DROP INDEX ${ix.name}` : null;
+        },
       },
     ],
   },
@@ -344,25 +380,32 @@ export function summary(run: ActiveRun<PgDb, PgStep>, last: PgStep) {
   const t = last.table ? db.tables[last.table] : undefined;
   const did = (kind: string) => run.steps.some((s) => s.kind === kind);
   const cost = `${plural(stats.reads, 'page')} read from disk, ${stats.hits} found in memory, ${stats.writes} written to disk, ${plural(stats.wal, 'log record')}.`;
-  const total = t ? t.heap.length + Object.keys(t.indexes[0]?.nodes ?? {}).length : 0;
-  const touched = last.visited.filter((p) => !p.endsWith('_pkey:0')).length;
+  const used = t?.indexes.find((x) => run.steps.some((s) => s.index === x.name));
+  const total = t ? t.heap.length + Object.keys(used?.nodes ?? {}).length : 0;
+  const touched = last.visited.length;
   const dead = t ? plural(deadCount(db, t), 'dead version') : '';
   const text = () => {
     if (run.error) return `${run.error}.`;
     if (did('no-match')) return 'no row matched, so nothing changed.';
+    if (did('index-build'))
+      return 'queries on this column can use the index now. In return, every new row needs one more entry.';
+    if (did('drop-index'))
+      return 'the rows are untouched, and writes have one index less to keep up to date.';
+    if (did('index-only') && !did('fetch') && !did('fetch-dead'))
+      return `the index alone had the answer. None of the ${t!.heap.length} table pages were read.`;
     if (did('plan-index') && run.result)
       return `the index led to the answer through ${touched} of the ${total} pages and blocks. ${did('next-leaf') || run.result.rows.length > 1 ? 'A range costs more the more rows are in it, not the bigger the table is.' : 'If the table doubled, this would cost about the same.'}`;
     if (did('plan-seq') && run.result)
       return `every table page was read to find ${plural(run.result.rows.length, 'row')}. If the table doubled, so would the work.`;
     if (did('update-hot') || did('update-move'))
-      return `an update is an insert plus a mark on the old row. ${did('update-move') ? 'The new address also needed a new index entry.' : 'The index was not touched.'} The table now holds ${dead}.`;
+      return `an update is an insert plus a mark on the old row. ${did('update-move') ? `The new address also needed a new entry in ${t!.indexes.length > 1 ? `all ${t!.indexes.length} indexes` : 'the index'}.` : 'No index was touched.'} The table now holds ${dead}.`;
     if (did('delete-row'))
       return `the row is invisible now, but its bytes are still there. The table holds ${dead} until it is vacuumed.`;
     if (did('vacuum-heap')) return 'dead versions are gone, and their space can be used again.';
     if (did('vacuum-scan')) return 'there was nothing to clean up.';
     if (did('checkpoint-write')) return 'the data files on disk now match memory.';
     if (did('create-heap')) return 'the table exists, but it has no pages until you insert something.';
-    return `the row went into a table page, and its key into the index${did('split-leaf') ? ', which had to split' : ''}. The log made it safe.`;
+    return `the row went into a table page, and its key into ${t && t.indexes.length > 1 ? `each of the ${t.indexes.length} indexes` : 'the index'}${did('split-leaf') ? ', which had to split' : ''}. The log made it safe.`;
   };
   return { text: text(), cost };
 }

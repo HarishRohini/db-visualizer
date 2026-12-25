@@ -18,6 +18,8 @@ export function compareKeys(a: Key, b: Key): number {
   }
   return 0;
 }
+/** A value as it is written in SQL. */
+export const quote = (v: Value) => (typeof v === 'string' ? `'${v.replaceAll("'", "''")}'` : String(v));
 export const showKey = (key: Key) => key.map((v) => v ?? 'null').join(', ');
 export const compareEntries = (a: IndexEntry, b: IndexEntry) =>
   compareKeys(a.key, b.key) || a.page - b.page || a.slot - b.slot;

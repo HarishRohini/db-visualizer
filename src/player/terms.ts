@@ -18,6 +18,8 @@ export const POSTGRES_TERMS: Record<string, string> = {
   'dead version':
     'A row version that no transaction can see any more. It takes up space until it is vacuumed.',
   bloat: 'Space taken by dead row versions, which scans still have to step over.',
+  'visibility map':
+    'A small extra file with a mark for each table page on which every row is visible to everyone.',
   planner: 'The part of PostgreSQL that decides how to run a query.',
   pg_class: 'The system table with one line for every table and index.',
   pg_attribute: 'The system table with one line for every column.',

@@ -1,4 +1,5 @@
 import type { Run, StepBase } from '../types';
+import type { Condition } from './sql';
 
 export type Value = number | string | null;
 export type ColumnType = 'int' | 'text';
@@ -30,6 +31,8 @@ export type Slot = Tuple | { kind: 'redirect'; to: number } | { kind: 'unused' }
 
 export interface HeapPage {
   lsn: number;
+  /** Set by VACUUM: every row here is visible to everyone. Any change to the page clears it. */
+  allVisible?: boolean;
   slots: Slot[];
 }
 
@@ -48,10 +51,15 @@ export interface IndexNode {
   next: number;
 }
 
+/** A column of an index: the plain value, or the value in lower case. */
+export interface IndexColumn {
+  col: string;
+  lower?: boolean;
+}
 export interface Index {
   /** Also the name of its file. */
   name: string;
-  cols: string[];
+  cols: IndexColumn[];
   unique: boolean;
   nodes: Record<number, IndexNode>;
   /** Block number of the root, or 0 while the index is empty. */
@@ -65,6 +73,17 @@ export interface Table {
   heap: HeapPage[];
   /** The primary key, if there is one, comes first. */
   indexes: Index[];
+}
+
+/** How a query finds its rows. */
+export interface Plan {
+  node: 'Seq Scan' | 'Index Scan' | 'Index Only Scan';
+  table: string;
+  index?: string;
+  /** Conditions answered by the index. */
+  indexCond: Condition[];
+  /** Conditions checked on each row afterwards. */
+  filter: Condition[];
 }
 
 export interface Frame {

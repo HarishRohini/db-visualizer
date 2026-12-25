@@ -10,11 +10,15 @@ import {
   IN_ORDER,
   insertUser,
   leavesOf,
+  lastRun,
   once,
   pagesOf,
   pagesScanned,
+  people,
+  PEOPLE_COUNT,
   repeat,
   ROUNDS,
+  tablePages,
   tenUsers,
   UPDATE_ALL,
   VACUUM,
@@ -299,4 +303,246 @@ const randomIds: Problem = {
   }),
 };
 
-export const PROBLEMS: Problem[] = [bloat, randomIds];
+/* ---------- an index that is not used ---------- */
+
+const looked = (db: PgDb, command: string) => cost(db, [command]).looked;
+const BY_NAME = "SELECT * FROM users WHERE name = 'Ada'";
+const ANY_CASE = "SELECT * FROM users WHERE lower(name) = 'ada'";
+const INDEX_LOWER = 'CREATE INDEX ON users (lower(name))';
+const NEW_USER = "INSERT INTO users VALUES (99, 'Olga', 41)";
+const nameIndexed = once(() => apply(people(), 'CREATE INDEX ON users (name)'));
+const lowerIndexed = once(() => apply(nameIndexed(), INDEX_LOWER));
+
+const ignoredIndex: Problem = {
+  id: 'ignored-index',
+  title: '“There is an index on name, but the query does not use it”',
+  symptom:
+    'Looking up a name was fast. Then search had to work for “ada” as well as “Ada”, and it became slow, with the same index in place.',
+  beats: [
+    {
+      id: 'exact',
+      chapter: 'Symptom',
+      title: 'The fast version',
+      intro: `This table has ${PEOPLE_COUNT} users and an index on name, so the names are in alphabetical order at the top. Find Ada.`,
+      action: 'Find Ada',
+      start: nameIndexed,
+      commands: [BY_NAME],
+      learned: ({ before }) =>
+        `with the index, ${looked(before, BY_NAME)} pages were enough: ${looked(before, BY_NAME) - 1} index blocks, then the one page with her row.`,
+    },
+    {
+      id: 'any-case',
+      chapter: 'Look inside',
+      title: 'Ignore upper and lower case',
+      intro:
+        'People type “ada”, “ADA” or “Ada”, so the query now compares lower(name) with “ada”. The index on name is still there.',
+      action: 'Run the new query',
+      question: {
+        text: 'Will the query use the index on name?',
+        answers: [
+          {
+            text: 'Yes, lower(name) is still about name',
+            right: ({ steps }) => steps[0].index === 'users_name_idx',
+            reason:
+              'The index is sorted by name. PostgreSQL cannot know where in that order a name with lower() applied would be.',
+          },
+          {
+            text: 'Yes, but the one on id',
+            right: ({ steps }) => steps[0].index === 'users_pkey',
+            reason: 'The query says nothing about id.',
+          },
+          {
+            text: 'No, it reads the whole table',
+            right: ({ steps }) => steps[0].kind === 'plan-seq',
+            reason:
+              'The index is sorted by name, not by lower(name). For PostgreSQL those are two different things.',
+          },
+        ],
+      },
+      commands: [ANY_CASE],
+      learned: ({ before }) =>
+        `an index only helps if the query uses exactly what it is sorted by. All ${looked(before, ANY_CASE)} table pages were read.`,
+    },
+    {
+      id: 'build',
+      chapter: 'Fix',
+      title: 'Index what the query asks for',
+      intro: 'An index can be sorted by the result of a function. Create one on lower(name).',
+      action: 'Create the index',
+      commands: [INDEX_LOWER],
+      learned: 'the new index holds the lower-case names. Use the buttons above the tree to compare the two.',
+    },
+    {
+      id: 'again',
+      chapter: 'Fix',
+      title: 'The same query again',
+      intro: 'The query has not changed. The planner now has an index that matches it.',
+      action: 'Run the query',
+      commands: [ANY_CASE],
+      learned: ({ before }) => `it is as fast as the first version again: ${looked(before, ANY_CASE)} pages.`,
+    },
+    {
+      id: 'compare',
+      chapter: 'Compare',
+      title: 'What it gains, and what it costs',
+      intro: 'The search is fast again. But every index has to be kept up to date on every insert.',
+      action: 'Try it yourself',
+      learned:
+        'an index speeds up some reads and slows down every write, so keep only the ones that are used.',
+    },
+  ],
+  compare: once(() => {
+    const pair = (f: (db: PgDb) => number) => [
+      { label: 'Before', value: f(nameIndexed()) },
+      { label: 'With the index', value: f(lowerIndexed()) },
+    ];
+    return {
+      title: 'Before and after CREATE INDEX',
+      note: `Counted in this simulation, with ${PEOPLE_COUNT} users. If the table grew ten times, the first number would grow ten times too. The second would hardly change.`,
+      metrics: [
+        { name: 'Pages looked at to find “ada”', values: pair((db) => looked(db, ANY_CASE)) },
+        { name: 'Pages looked at to insert one user', values: pair((db) => looked(db, NEW_USER)) },
+      ],
+      advice: [
+        'Look at the filter in the query plan. If a column is wrapped in a function, index the same expression:',
+        'The same happens with date(created_at) = …, or when a column has to be converted to another type first. Often the query can be written another way instead, such as a range on created_at.',
+        'A pattern that starts with a wildcard, such as LIKE ’%da’, cannot use this kind of index either: there is no first letter to look up.',
+      ],
+      sql: "EXPLAIN SELECT * FROM users WHERE lower(name) = 'ada';\n\nCREATE INDEX ON users (lower(name));",
+    };
+  }),
+};
+
+/* ---------- select * ---------- */
+
+const ALL_COLUMNS = 'SELECT * FROM users WHERE age = 30';
+const ONE_COLUMN = 'SELECT name FROM users WHERE age = 30';
+const TOUCH_ONE = 'UPDATE users SET age = 32 WHERE id = 1';
+const covered = once(() => apply(people(), 'CREATE INDEX ON users (age, name)', 'VACUUM users'));
+const stale = once(() => apply(covered(), TOUCH_ONE));
+const matches = once(() => lastRun(covered(), ALL_COLUMNS).rows.length);
+const pagesUsed = ({ after }: { after: PgDb }) => tablePages(after, ONE_COLUMN);
+
+const selectStar: Problem = {
+  id: 'select-star',
+  title: '“SELECT * is slow, but selecting one column is fast”',
+  symptom:
+    'Two queries with the same filter, the same index and the same rows. One of them reads far more from disk.',
+  beats: [
+    {
+      id: 'star',
+      chapter: 'Symptom',
+      title: 'Everyone who is 30',
+      intro:
+        'There is an index on age and name: sorted by age, and by name within the same age. This query wants every column.',
+      action: 'Run SELECT *',
+      start: covered,
+      commands: [ALL_COLUMNS],
+      learned: ({ before }) =>
+        `the index found the ${matches()} rows at once, but they are on ${tablePages(before, ALL_COLUMNS)} different pages, and each one had to be read.`,
+    },
+    {
+      id: 'one-column',
+      chapter: 'Look inside',
+      title: 'Only the name',
+      intro: 'Now the same filter, but only the name is needed.',
+      action: 'Run SELECT name',
+      question: {
+        text: 'How many table pages will this read?',
+        answers: [
+          {
+            text: 'The same as before',
+            right: ({ before }) => tablePages(before, ONE_COLUMN) === tablePages(before, ALL_COLUMNS),
+            reason: 'That would be true if the name had to come from the table.',
+          },
+          {
+            text: 'One',
+            right: ({ before }) => tablePages(before, ONE_COLUMN) === 1,
+            reason: 'The rows are not next to each other, so one page would never be enough.',
+          },
+          {
+            text: 'None',
+            right: ({ before }) => tablePages(before, ONE_COLUMN) === 0,
+            reason: 'The name is part of the index key, so the answer is already there.',
+          },
+        ],
+      },
+      commands: [ONE_COLUMN],
+      learned:
+        'when an index holds every column a query needs, the table can be left out. That is an index-only scan.',
+    },
+    {
+      id: 'stale',
+      chapter: 'Look inside',
+      title: 'After one small update',
+      intro:
+        'Index entries do not say whether a row is still visible. That is only safe to skip for pages marked all-visible. Now someone updates Grace, who is not even 30. Her page also holds Edgar, who is.',
+      action: 'Update, then ask again',
+      question: {
+        text: 'How many table pages will the same query read now?',
+        answers: [
+          {
+            text: 'None, as before',
+            right: (o) => pagesUsed(o) === 0,
+            reason: 'The update cleared the mark on her page, so the rows there have to be checked.',
+          },
+          {
+            text: 'One',
+            right: (o) => pagesUsed(o) === 1,
+            reason:
+              'Her old page is no longer all-visible, so Edgar has to be checked there. The other pages still have their mark.',
+          },
+          {
+            text: 'All of them again',
+            right: (o) => pagesUsed(o) > 1,
+            reason: 'The mark is kept for each page, so the other pages are not affected.',
+          },
+        ],
+      },
+      commands: [TOUCH_ONE, ONE_COLUMN],
+      brief: true,
+      learned: 'the more a table changes, the more often an index-only scan has to go back to the table.',
+    },
+    {
+      id: 'vacuum',
+      chapter: 'Fix',
+      title: 'VACUUM brings the marks back',
+      intro: 'VACUUM removes dead versions, and it also marks clean pages as all-visible again.',
+      action: 'VACUUM, then ask again',
+      commands: [VACUUM, ONE_COLUMN],
+      learned: 'VACUUM is not only about space. It also keeps index-only scans fast.',
+    },
+    {
+      id: 'compare',
+      chapter: 'Compare',
+      title: 'Same rows, different work',
+      intro: `All four queries found the same ${matches()} people through the same index.`,
+      action: 'Try it yourself',
+      learned:
+        'ask only for the columns you need. If one query matters a lot, give it an index that holds them all.',
+    },
+  ],
+  compare: once(() => ({
+    title: `Finding ${matches()} people out of ${PEOPLE_COUNT}`,
+    note: 'Counted in this simulation. PostgreSQL also looks at the visibility map, a tiny extra file, which is left out here.',
+    metrics: [
+      {
+        name: 'Table pages read',
+        values: [
+          { label: 'SELECT *', value: tablePages(covered(), ALL_COLUMNS) },
+          { label: 'SELECT name', value: tablePages(covered(), ONE_COLUMN) },
+          { label: '… after an update', value: tablePages(stale(), ONE_COLUMN) },
+          { label: '… after VACUUM', value: tablePages(apply(stale(), VACUUM), ONE_COLUMN) },
+        ],
+      },
+    ],
+    advice: [
+      'A column can be stored in the index without being part of the sort order:',
+      'EXPLAIN (ANALYZE) prints “Heap Fetches” for an index-only scan. If that number is high, the table needs VACUUM more often.',
+      'Do not put every column in an index. Updating any column that is in an index means a new entry in every index of the table.',
+    ],
+    sql: 'CREATE INDEX ON users (age) INCLUDE (name);',
+  })),
+};
+
+export const PROBLEMS: Problem[] = [bloat, ignoredIndex, selectStar, randomIds];

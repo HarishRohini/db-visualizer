@@ -67,3 +67,27 @@ export function leavesOf(db: PgDb, keysPerBlock: number) {
   const keys = leaves.reduce((n, l) => n + l.keys.length, 0);
   return { blocks: leaves.length, full: Math.round((100 * keys) / (leaves.length * keysPerBlock)) };
 }
+
+/* ---------- a table with a second index ---------- */
+
+const PEOPLE =
+  'Grace Ada Edgar Linus Noor Ken Radia Alan Joan Pat Mary Don Hedy Tony Karen Dennis Bjarne Guido James Brian Rob Ruth Vint Tim Leslie Sofia Omar Mei Ivan Lena Hugo Nina Theo Zara Carl Elsa Finn Iris Jon Uma'.split(
+    ' ',
+  );
+/** Six people aged 30, on six different pages. */
+const THIRTY = [3, 9, 14, 22, 28, 37];
+export const PEOPLE_COUNT = PEOPLE.length;
+export const people = once(() =>
+  apply(
+    emptyDb(),
+    CREATE_USERS,
+    ...PEOPLE.map(
+      (name, i) =>
+        `INSERT INTO users VALUES (${i + 1}, '${name}', ${THIRTY.includes(i + 1) ? 30 : 31 + ((i * 7) % 19)})`,
+    ),
+  ),
+);
+export const lastRun = (db: PgDb, command: string) => run(db, command).steps.at(-1)!;
+/** How many pages of the table itself a query looks at. */
+export const tablePages = (db: PgDb, command: string) =>
+  lastRun(db, command).visited.filter((k) => k.startsWith('users:')).length;

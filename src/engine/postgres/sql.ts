@@ -1,8 +1,7 @@
-import type { Column, Value } from './types';
+import type { Column, IndexColumn, Value } from './types';
 
 export type Comparison = '=' | '<>' | '<' | '>' | '<=' | '>=';
-export interface Condition {
-  col: string;
+export interface Condition extends IndexColumn {
   op: Comparison;
   value: Value;
 }
@@ -10,6 +9,8 @@ export type Assignment = { col: string; value: Value } | { col: string; from: st
 
 export type Statement =
   | { type: 'create'; table: string; cols: Column[] }
+  | { type: 'create-index'; name: string | null; table: string; cols: IndexColumn[] }
+  | { type: 'drop-index'; name: string }
   | { type: 'insert'; table: string; cols: string[] | null; rows: Value[][] }
   | { type: 'select'; table: string; cols: string[] | null; where: Condition[] }
   | { type: 'update'; table: string; set: Assignment[]; where: Condition[] }
@@ -78,6 +79,12 @@ export function parse(sql: string): Statement {
       return k.v;
     }
     if (eat('null')) return null;
+    if (eat('lower')) {
+      need('(');
+      const v = value();
+      need(')');
+      return typeof v === 'string' ? v.toLowerCase() : v;
+    }
     fail(`expected a value but found ${show(k)}`);
   };
   const commaList = <T>(item: () => T): T[] => {
@@ -91,22 +98,30 @@ export function parse(sql: string): Statement {
     need(')');
     return out;
   };
+  /** A column, or lower(column). */
+  const expression = (): IndexColumn => {
+    const col = name();
+    if (col !== 'lower' || !eat('(')) return { col };
+    const inner = name();
+    need(')');
+    return { col: inner, lower: true };
+  };
   const where = (): Condition[] => {
     const out: Condition[] = [];
     if (!eat('where')) return out;
     do {
-      const col = name();
+      const left = expression();
       if (eat('between')) {
-        out.push({ col, op: '>=', value: value() });
+        out.push({ ...left, op: '>=', value: value() });
         need('and');
-        out.push({ col, op: '<=', value: value() });
+        out.push({ ...left, op: '<=', value: value() });
         continue;
       }
       const k = peek();
       if (k?.t !== 'op' || !['=', '<', '>', '<=', '>=', '<>', '!='].includes(k.v))
         fail(`expected a comparison but found ${show(k)}`);
       i++;
-      out.push({ col, op: (k.v === '!=' ? '<>' : k.v) as Comparison, value: value() });
+      out.push({ ...left, op: (k.v === '!=' ? '<>' : k.v) as Comparison, value: value() });
     } while (eat('and'));
     return out;
   };
@@ -144,12 +159,26 @@ export function parse(sql: string): Statement {
 
   let out: Statement;
   if (eat('create')) {
+    if (eat('index')) {
+      const given = is('on') ? null : name();
+      need('on');
+      const table = name();
+      const cols = inParens(expression);
+      if (cols.length > 3) fail('an index can have up to three columns here');
+      if (i < tokens.length) fail(`did not expect ${show(peek())}`);
+      return { type: 'create-index', name: given, table, cols };
+    }
+    if (is('unique')) fail('only a primary key can be unique here');
     need('table');
     const table = name();
     const cols = inParens(column);
     if (cols.filter((c) => c.pk).length > 1) fail('only one primary key column is supported');
     if (new Set(cols.map((c) => c.name)).size < cols.length) fail('a column name is used twice');
     out = { type: 'create', table, cols };
+  } else if (eat('drop')) {
+    if (is('table')) fail('tables cannot be dropped here. Use Undo to go back');
+    need('index');
+    out = { type: 'drop-index', name: name() };
   } else if (eat('insert')) {
     need('into');
     const table = name();
@@ -169,7 +198,8 @@ export function parse(sql: string): Statement {
     out = { type: 'delete', table: name(), where: where() };
   } else if (eat('vacuum')) out = { type: 'vacuum', table: peek() ? name() : null };
   else if (eat('checkpoint')) out = { type: 'checkpoint' };
-  else fail('try CREATE TABLE, INSERT, SELECT, UPDATE, DELETE, VACUUM or CHECKPOINT');
+  else
+    fail('try CREATE TABLE, CREATE INDEX, DROP INDEX, INSERT, SELECT, UPDATE, DELETE, VACUUM or CHECKPOINT');
   if (i < tokens.length) fail(`did not expect ${show(peek())}`);
   return out;
 }

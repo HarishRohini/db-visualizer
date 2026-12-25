@@ -13,6 +13,8 @@ const OPS: Record<string, string> = {
   'Btree/SPLIT_L': 'Index block split',
   'Btree/SPLIT_R': 'Index block split',
   'Btree/NEWROOT': 'New index root',
+  'XLOG/FPI': 'Index block written',
+  'Heap2/VISIBLE': 'Page marked all-visible',
   'Btree/VACUUM': 'Keys removed',
   'Btree/UNLINK_PAGE': 'Index block removed',
   'Transaction/COMMIT': 'Commit',

@@ -210,7 +210,39 @@ test('Problem: random ids, using only the keyboard', async ({ page }) => {
   await expect(heading(page)).toHaveText('Ids that grow over time');
 
   await page.getByRole('link', { name: 'All problems' }).click();
-  await expect(page.getByRole('link', { name: /^Investigate/ })).toHaveCount(2);
+  await expect(page.getByRole('link', { name: /^Investigate/ })).toHaveCount(4);
   await page.goBack();
   await expect(heading(page)).toHaveText('Ids that grow over time');
+});
+
+test('Problem: an index that is not used', async ({ page }) => {
+  await page.goto('/#ignored-index');
+  await continueTo(page, 'Ignore upper and lower case');
+  await button(page, 'No, it reads the whole table').click();
+  await continueTo(page, 'Index what the query asks for');
+  await continueTo(page, 'Sort the keys and build the tree');
+  const tabs = page.getByRole('group', { name: 'Indexes' }).filter({ visible: true });
+  await expect(tabs.getByRole('button', { pressed: true })).toHaveText('lower(name)');
+  await continueTo(page, 'The same query again');
+  await tabs.getByRole('button', { name: 'name', exact: true }).click();
+  await expect(page.locator('.key', { hasText: 'Ada' }).filter({ visible: true }).first()).toBeVisible();
+  await continueTo(page, 'What it gains, and what it costs');
+  await next(page).click();
+  await button(page, 'Drop an index').click();
+  await finish(page);
+  await expect(tabs.getByRole('button')).toHaveCount(2);
+});
+
+test('Problem: SELECT * and an index-only scan', async ({ page }) => {
+  await page.goto('/#select-star');
+  await continueTo(page, 'Only the name');
+  await button(page, 'None').click();
+  await continueTo(page, 'Answer from the index alone');
+  await expect(page.locator('.pages .page.read, .pages .page.write')).toHaveCount(0);
+  await continueTo(page, 'After one small update');
+  await button(page, 'One').click();
+  await continueTo(page, 'Check the row in the table');
+  await continueTo(page, 'VACUUM brings the marks back');
+  await continueTo(page, 'Same rows, different work');
+  await expect(page.locator('.metrics dd').filter({ visible: true })).toHaveText(['6', '0', '1', '0']);
 });

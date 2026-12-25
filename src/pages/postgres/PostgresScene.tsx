@@ -1,5 +1,13 @@
 import { useState } from 'react';
-import { isTuple, parse, type IndexEntry, type PgDb, type PgStep, type Value } from '../../engine/postgres';
+import {
+  columnText,
+  isTuple,
+  parse,
+  type IndexEntry,
+  type PgDb,
+  type PgStep,
+  type Value,
+} from '../../engine/postgres';
 import type { SceneProps } from '../../player/Journey';
 import { Zone } from '../../player/Zone';
 import { Arrows } from './Arrows';
@@ -13,6 +21,7 @@ import { TreeView } from './TreeView';
 export function PostgresScene({ step, db, before, beat, guessing }: SceneProps<PgDb, PgStep>) {
   const [detail, setDetail] = useState(false);
   const [selection, setSelection] = useState<Selection | null>(null);
+  const [pickedIndex, setPickedIndex] = useState<string | null>(null);
   const [picked, setPicked] = useState<string | null>(null);
 
   if (beat?.id === 'create') return <CreateScene step={step} db={db} />;
@@ -24,7 +33,8 @@ export function PostgresScene({ step, db, before, beat, guessing }: SceneProps<P
   const name = [step?.table, picked, names[0]].find((n) => n && db.tables[n]);
   const table = name ? db.tables[name] : undefined;
   const old = name ? before.tables[name] : undefined;
-  const index = table?.indexes[0];
+  const shown = step?.index ?? pickedIndex;
+  const index = table?.indexes.find((x) => x.name === shown) ?? table?.indexes.at(-1);
   const fidOf = (e: IndexEntry) => {
     const row = table?.heap[e.page]?.slots[e.slot - 1];
     return isTuple(row) ? rowFid(table!.name, e.page, e.slot, row.xmin) : '';
@@ -37,8 +47,31 @@ export function PostgresScene({ step, db, before, beat, guessing }: SceneProps<P
       <div className="picture">
         <Tray step={step} commands={step || beat?.fold ? [] : (beat?.commands ?? [])} />
         <Zone
-          title={table ? `Index of ${table.name}` : 'Index'}
-          note="Keys in sorted order. Under each key is the address of its row: page, slot."
+          title={
+            !table
+              ? 'Index'
+              : index && table.indexes.length > 1
+                ? `Index ${index.name}`
+                : `Index of ${table.name}`
+          }
+          note={`${index && table!.indexes.length > 1 ? `Sorted by ${index.cols.map(columnText).join(', then ')}.` : 'Keys in sorted order.'} Under each key is the address of its row: page, slot.`}
+          extra={
+            table &&
+            table.indexes.length > 1 && (
+              <span className="row end" role="group" aria-label="Indexes">
+                {table.indexes.map((x) => (
+                  <button
+                    key={x.name}
+                    aria-pressed={x === index}
+                    disabled={!!step?.index && x !== index}
+                    onClick={() => setPickedIndex(x.name)}
+                  >
+                    {x.cols.map(columnText).join(', ')}
+                  </button>
+                ))}
+              </span>
+            )
+          }
           filled
           active={active('Index')}
         >

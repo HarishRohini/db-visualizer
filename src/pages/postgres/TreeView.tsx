@@ -9,7 +9,15 @@ import {
   type PgStep,
 } from '../../engine/postgres';
 
-const KEY = { w: 50, h: 34 };
+const KEY = { min: 50, max: 116, h: 34 };
+/** Wide enough for the longest key, so that all blocks of an index look alike. */
+const keyWidth = (ix: Index) => {
+  const longest = Math.max(
+    ...Object.values(ix.nodes).flatMap((n) => n.keys.map((k) => showKey(k.key).length)),
+    0,
+  );
+  return Math.min(KEY.max, Math.max(KEY.min, longest * 8.4 + 14));
+};
 const GAP = { x: 30, y: 62 };
 const TOP = 26;
 
@@ -20,13 +28,14 @@ const signFid = (index: string, e: IndexEntry) => `sign:${index}:${showKey(e.key
 /** Position every block: leaves side by side, parents centred above their children. */
 function layout(t: Index) {
   const levels: number[][] = [];
+  const w1 = keyWidth(t);
   for (let first = t.root; first; first = t.nodes[first].children[0]) {
     const level: number[] = [];
     for (let b = first; b; b = t.nodes[b].next) level.push(b);
     levels.push(level);
     if (t.nodes[first].leaf) break;
   }
-  const width = (b: number) => Math.max(1, t.nodes[b].keys.length) * KEY.w;
+  const width = (b: number) => Math.max(1, t.nodes[b].keys.length) * w1;
   const at: Record<number, { x: number; y: number; w: number }> = {};
   let right = 0;
   let leafX = 4;
@@ -50,6 +59,7 @@ function layout(t: Index) {
   return {
     blocks: levels.flat(),
     at,
+    keyW: w1,
     width: right + 4,
     height: TOP + (levels.length - 1) * (KEY.h + GAP.y) + KEY.h + 26,
   };
@@ -64,7 +74,7 @@ interface Props {
 
 export function TreeView({ index, before, step, rowFid }: Props) {
   const scroller = useRef<HTMLDivElement>(null);
-  const { blocks, at, width, height } = layout(index);
+  const { blocks, at, keyW, width, height } = layout(index);
   const id = (b: number) => indexKey(index.name, b);
   const visited = (b: number) => !!step?.visited.includes(id(b));
   const state = (b: number) => {
@@ -89,7 +99,7 @@ export function TreeView({ index, before, step, rowFid }: Props) {
             const node = index.nodes[b];
             const p = at[b];
             const lines = node.children.map((c, i) => {
-              const sx = p.x + i * KEY.w;
+              const sx = p.x + i * keyW;
               const ex = at[c].x + at[c].w / 2;
               const sy = p.y + KEY.h;
               const ey = at[c].y - 20;
@@ -145,7 +155,7 @@ export function TreeView({ index, before, step, rowFid }: Props) {
                   <span
                     key={`${showKey(k.key)}:${k.page}:${k.slot}`}
                     className={`key ${tone}`}
-                    style={{ left: i * KEY.w, width: KEY.w, height: KEY.h }}
+                    style={{ left: i * keyW, width: keyW, height: KEY.h }}
                     data-fid={node.leaf ? entryFid(index.name, k) : signFid(index.name, k)}
                     data-from={node.leaf ? rowFid(k) : entryFid(index.name, k)}
                     data-entry={isEntry ? '' : undefined}
@@ -155,11 +165,11 @@ export function TreeView({ index, before, step, rowFid }: Props) {
                 );
               })}
               {!node.keys.length && (
-                <span className="key empty" style={{ left: 0, width: KEY.w, height: KEY.h }} />
+                <span className="key empty" style={{ left: 0, width: keyW, height: KEY.h }} />
               )}
               {node.leaf &&
                 node.keys.map((k, i) => (
-                  <span key={i} className="address" style={{ left: i * KEY.w, width: KEY.w, top: KEY.h }}>
+                  <span key={i} className="address" style={{ left: i * keyW, width: keyW, top: KEY.h }}>
                     {k.page},{k.slot}
                   </span>
                 ))}

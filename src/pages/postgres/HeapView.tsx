@@ -56,6 +56,7 @@ export function HeapView({ db, table, before, step, detail, onSelect }: Props) {
                   ? `${free} of ${PAGE_SIZE} bytes free`
                   : `${Math.round(100 - (free / PAGE_SIZE) * 100)}% full`}
               </small>
+              {page.allVisible && (detail || table.indexes.length > 1) && <small>all-visible</small>}
               {step?.probe && touched && !changed && (
                 <span className="probe" data-fid="probe" data-from="tray">
                   {step.probe}

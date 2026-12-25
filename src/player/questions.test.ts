@@ -54,6 +54,8 @@ describe('every question has exactly one right answer', () => {
     const answers = PROBLEMS.map((p) => rightAnswers({ ...postgres, beats: p.beats }));
     expect(answers).toEqual([
       { 'four-nights': ['5 or more'], 'late-vacuum': ['As many as before'] },
+      { 'any-case': ['No, it reads the whole table'] },
+      { 'one-column': ['None'], stale: ['One'] },
       { compare: ['Pages read from disk'] },
     ]);
   });

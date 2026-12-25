@@ -19,6 +19,7 @@ import {
   align,
   upper,
 } from './page';
+import { boundsOf, choosePlan, columnText, columnValue, conditionText, keyOf, test } from './plan';
 import { parse, type Condition, type Statement } from './sql';
 import type {
   Address,
@@ -32,6 +33,7 @@ import type {
   PgRun,
   PgStep,
   PgZone,
+  Plan,
   Slot,
   Table,
   Tuple,
@@ -75,9 +77,6 @@ class DuplicateKey extends Error {
 
 const plural = (n: number, one: string, many = one + 's') => (n === 1 ? one : many);
 const pkIndex = (t: Table) => t.cols.findIndex((c) => c.pk);
-const literal = (v: Value) => (typeof v === 'string' ? `'${v}'` : String(v));
-const keyOf = (t: Table, ix: Index, values: Value[]): Key =>
-  ix.cols.map((name) => values[t.cols.findIndex((c) => c.name === name)]);
 /** Sorts before every real entry with the same key. */
 const lowest = (key: Key): IndexEntry => ({ key, page: -1, slot: 0 });
 /** Which child to follow: the number of separators that are not greater than the target. */
@@ -124,6 +123,12 @@ class Executor {
     switch (q.type) {
       case 'create':
         this.create(q);
+        return null;
+      case 'create-index':
+        this.createIndex(q);
+        return null;
+      case 'drop-index':
+        this.dropIndex(q.name);
         return null;
       case 'insert':
         this.insert(q);
@@ -253,7 +258,9 @@ class Executor {
   /* ---------- lookups and checks ---------- */
 
   private getTable(name: string): Table {
-    return this.db.tables[name] ?? fail(`relation "${name}" does not exist`);
+    return Object.hasOwn(this.db.tables, name)
+      ? this.db.tables[name]
+      : fail(`relation "${name}" does not exist`);
   }
 
   private column(t: Table, name: string): number {
@@ -281,12 +288,13 @@ class Executor {
   }
 
   private matches(t: Table, conditions: Condition[], values: Value[]): boolean {
-    return conditions.every(({ col, op, value }) => {
-      const v = values[this.column(t, col)];
-      if (v === null || value === null) return false;
-      const c = compare(v, value);
-      return { '=': c === 0, '<>': c !== 0, '<': c < 0, '>': c > 0, '<=': c <= 0, '>=': c >= 0 }[op];
-    });
+    return conditions.every((c) => test(c, columnValue(t, c, values)));
+  }
+
+  /** Any change to a page means that not every row on it is visible to everyone. */
+  private touch(t: Table, page: number) {
+    t.heap[page].allVisible = false;
+    this.pin(heapKey(t.name, page), { dirty: true });
   }
 
   /* ---------- statements ---------- */
@@ -294,7 +302,7 @@ class Executor {
   private create(q: Extract<Statement, { type: 'create' }>) {
     const { db } = this;
     const { table: name, cols } = q;
-    if (db.tables[name]) fail(`relation "${name}" already exists`);
+    if (db.classes.some((c) => c.name === name)) fail(`relation "${name}" already exists`);
     this.xid = db.nextXid++;
     this.log('Heap/INSERT', 'pg_class, pg_attribute', 180);
     db.classes.push({ name, kind: 'table' });
@@ -328,7 +336,7 @@ class Executor {
     if (pkIndex(table) >= 0) {
       const ix: Index = {
         name: `${name}_pkey`,
-        cols: [cols[pkIndex(table)].name],
+        cols: [{ col: cols[pkIndex(table)].name }],
         unique: true,
         nodes: {},
         root: 0,
@@ -346,6 +354,113 @@ class Executor {
         { pages: [indexKey(ix.name, 0)] },
       );
     }
+    this.commit();
+  }
+
+  private createIndex(q: Extract<Statement, { type: 'create-index' }>) {
+    const { db } = this;
+    const t = this.getTable(q.table);
+    for (const c of q.cols)
+      if (t.cols[this.column(t, c.col)].type !== 'text' && c.lower) fail('lower() needs a text column');
+    const taken = (n: string) => db.classes.some((c) => c.name === n);
+    let name = q.name;
+    if (name && taken(name)) fail(`relation "${name}" already exists`);
+    if (!name) {
+      const base = `${t.name}_${q.cols.map((c) => (c.lower ? 'lower' : c.col)).join('_')}_idx`;
+      name = base;
+      for (let i = 1; taken(name); i++) name = base + i;
+    }
+    this.xid = db.nextXid++;
+    const by = q.cols.map(columnText).join(', ');
+    t.heap.forEach((_, p) => this.pin(heapKey(t.name, p)));
+    this.step(
+      'index-read-table',
+      'Table',
+      'Read the whole table once',
+      `The new index needs an entry for every row, so all ${t.heap.length} pages of ${t.name} are read. This is why creating an index on a big table takes a while.`,
+      { pages: t.heap.map((_, p) => heapKey(t.name, p)) },
+    );
+    const ix: Index = { name, cols: q.cols, unique: false, nodes: {}, root: 0, lastBlock: 0 };
+    t.indexes.push(ix);
+    db.classes.push({ name, kind: 'index' });
+    this.log('Heap/INSERT', 'pg_class, pg_index', 180);
+    this.build(ix, this.entriesFor(t, ix));
+    const blocks = [0, ...Object.keys(ix.nodes).map(Number)];
+    for (const b of blocks) {
+      this.pin(indexKey(name, b), { dirty: true, isNew: true });
+      this.log('XLOG/FPI', `${name} block ${b}`, 256);
+    }
+    this.step(
+      'index-build',
+      'Index',
+      'Sort the keys and build the tree',
+      `The entries are sorted by ${by}, written into leaves from left to right, and then the levels above are added. Building from sorted keys needs no splits, and it leaves full blocks behind.`,
+      { index: name, pages: blocks.map((b) => indexKey(name, b)) },
+    );
+    this.commit();
+  }
+
+  /** One entry for every visible row. It points at the start of the row's version chain. */
+  private entriesFor(t: Table, ix: Index): IndexEntry[] {
+    return t.heap
+      .flatMap((page, p) =>
+        page.slots.flatMap((s, i) => {
+          if (s.kind === 'unused' || (isTuple(s) && s.heapOnly)) return [];
+          const { tuple } = followChain(this.db, t, p, i + 1);
+          return tuple ? [{ key: keyOf(t, ix, tuple.values), page: p, slot: i + 1 }] : [];
+        }),
+      )
+      .sort(compareEntries);
+  }
+
+  /** Build a tree from the bottom up. */
+  private build(ix: Index, entries: IndexEntry[]) {
+    if (!entries.length) return;
+    let level: { block: number; first: IndexEntry }[] = [];
+    for (let i = 0; i < entries.length; i += MAX_KEYS) {
+      const keys = entries.slice(i, i + MAX_KEYS);
+      const block = this.newNode(ix, { leaf: true, keys, children: [], next: 0 });
+      level.push({ block, first: keys[0] });
+    }
+    for (;;) {
+      level.forEach((n, i) => (ix.nodes[n.block].next = level[i + 1]?.block ?? 0));
+      if (level.length === 1) break;
+      const above: typeof level = [];
+      for (let i = 0; i < level.length;) {
+        // Never leave a single child for the last block.
+        const take = level.length - i === MAX_KEYS + 2 ? MAX_KEYS : MAX_KEYS + 1;
+        const group = level.slice(i, i + take);
+        const block = this.newNode(ix, {
+          leaf: false,
+          keys: group.slice(1).map((n) => ({ ...n.first })),
+          children: group.map((n) => n.block),
+          next: 0,
+        });
+        above.push({ block, first: group[0].first });
+        i += take;
+      }
+      level = above;
+    }
+    ix.root = level[0].block;
+  }
+
+  private dropIndex(name: string) {
+    const t = Object.values(this.db.tables).find((x) => x.indexes.some((ix) => ix.name === name));
+    const ix = t?.indexes.find((x) => x.name === name);
+    if (!t || !ix) fail(`index "${name}" does not exist`);
+    if (ix.unique) fail(`cannot drop index ${name}: the primary key of ${t.name} needs it`);
+    this.table = t.name;
+    this.xid = this.db.nextXid++;
+    t.indexes = t.indexes.filter((x) => x !== ix);
+    this.db.classes = this.db.classes.filter((c) => c.name !== name);
+    this.forget([0, ...Object.keys(ix.nodes).map(Number)].map((b) => indexKey(name, b)));
+    this.log('Heap/DELETE', 'pg_class, pg_index', 56);
+    this.step(
+      'drop-index',
+      'Disk',
+      'Remove the index file',
+      `${name} leaves the catalog and its file is deleted. The table is not touched: an index only holds copies.`,
+    );
     this.commit();
   }
 
@@ -437,20 +552,29 @@ class Executor {
       ...extra,
     };
     p.slots[slot - 1] = tuple;
-    this.pin(heapKey(t.name, page), { dirty: true });
+    this.touch(t, page);
     return slot;
   }
 
   private select(q: Extract<Statement, { type: 'select' }>): QueryResult {
     const t = this.getTable(q.table);
     const cols = (q.cols ?? t.cols.map((c) => c.name)).map((c) => this.column(t, c));
-    const hits = this.scan(t, q.where);
+    const hits = this.scan(
+      t,
+      q.where,
+      cols.map((i) => t.cols[i].name),
+    );
     this.step(
       'result',
       'Query',
       'Return the result',
       `${hits.length} ${plural(hits.length, 'row')}. Nothing was changed, so there is no transaction number, no log record and nothing to flush.`,
-      { rows: hits.map(([p, s]) => rowKey(t.name, p, s)) },
+      {
+        // Rows answered from an index alone were never looked at.
+        rows: hits
+          .filter(([p]) => this.visited.has(heapKey(t.name, p)))
+          .map(([p, s]) => rowKey(t.name, p, s)),
+      },
     );
     return {
       cols: cols.map((i) => t.cols[i].name),
@@ -488,7 +612,8 @@ class Executor {
       const values = [...old.values];
       for (const s of setters) values[s.to] = s.next(old.values);
       const size = this.rowSize(t, values);
-      const sameKey = t.indexes.every((ix) => !compareKeys(keyOf(t, ix, values), keyOf(t, ix, old.values)));
+      const changed = t.cols.filter((_, i) => values[i] !== old.values[i]).map((c) => c.name);
+      const sameKey = !t.indexes.some((ix) => ix.cols.some((c) => changed.includes(c.col)));
       const room = fits(t.heap[page], size);
       const hot = sameKey && room;
       let target = room ? page : t.heap.findIndex((p) => fits(p, size));
@@ -498,7 +623,7 @@ class Executor {
       }
       const to = this.place(t, target, values, size, { fromUpdate: true, ...(hot && { heapOnly: true }) });
       Object.assign(old, { xmax: this.xid, ctid: [target, to] as Address, hotUpdated: hot });
-      this.pin(heapKey(t.name, page), { dirty: true });
+      this.touch(t, page);
       const lsn = this.log(
         hot ? 'Heap/HOT_UPDATE' : 'Heap/UPDATE',
         `(${page},${slot}) to (${target},${to})`,
@@ -506,11 +631,14 @@ class Executor {
       );
       t.heap[page].lsn = lsn;
       t.heap[target].lsn = lsn;
+      const many = t.indexes.length > 1;
       const reason = hot
         ? 'No indexed column changed and the page had room, so this is a HOT update: the index is not touched.'
         : sameKey
-          ? 'The page had no room for the copy, so the row has a new address and the index needs a second entry.'
-          : 'The key itself changed, so the index needs a new entry.';
+          ? `The page had no room for the copy, so the row has a new address and ${many ? `all ${t.indexes.length} indexes need` : 'the index needs'} a second entry.`
+          : many
+            ? `An indexed column changed, so all ${t.indexes.length} indexes need a new entry, even the ones whose own column stayed the same.`
+            : 'The key itself changed, so the index needs a new entry.';
       this.step(
         hot ? 'update-hot' : 'update-move',
         'Table',
@@ -539,7 +667,7 @@ class Executor {
     for (const [page, slot] of hits) {
       const row = t.heap[page].slots[slot - 1] as Tuple;
       Object.assign(row, { xmax: this.xid, hotUpdated: false, ctid: [page, slot] as Address });
-      this.pin(heapKey(t.name, page), { dirty: true });
+      this.touch(t, page);
       t.heap[page].lsn = this.log('Heap/DELETE', `${t.name} (${page},${slot})`, 56);
       this.step(
         'delete-row',
@@ -580,42 +708,45 @@ class Executor {
 
   /* ---------- finding rows ---------- */
 
-  private scan(t: Table, where: Condition[]): Address[] {
-    const conditions = where.map((c) => ({
-      ...c,
-      value: this.checkValue(t, this.column(t, c.col), c.value, false),
-    }));
-    const ix = t.indexes[0];
-    const onKey = conditions.filter((c) => c.col === ix?.cols[0] && c.op !== '<>' && c.value !== null);
-    const filter = conditions.map((c) => `${c.col} ${c.op} ${literal(c.value)}`).join(' and ');
-    return onKey.length
-      ? this.indexScan(t, ix, conditions, onKey, filter)
-      : this.seqScan(t, conditions, filter);
+  /** Find rows. `needed` lists the columns a query returns, or is null when whole rows are needed. */
+  private scan(t: Table, where: Condition[], needed: string[] | null = null): Address[] {
+    const conditions = where.map((c) => {
+      const i = this.column(t, c.col);
+      if (c.lower && t.cols[i].type !== 'text') fail('lower() needs a text column');
+      return { ...c, value: this.checkValue(t, i, c.value, false) };
+    });
+    const plan = choosePlan(t, conditions, needed);
+    return plan.index ? this.indexScan(t, plan) : this.seqScan(t, conditions, conditionText(conditions));
   }
 
-  private indexScan(t: Table, ix: Index, all: Condition[], onKey: Condition[], filter: string): Address[] {
-    const key = (c: Condition) => c.value as string | number;
-    const from = onKey
-      .filter((c) => c.op === '=' || c.op === '>' || c.op === '>=')
-      .map(key)
-      .sort(compare)
-      .at(-1);
-    const beyond = (v: string | number) =>
-      onKey.some((c) => {
-        const d = compare(v, key(c));
-        return (c.op === '=' && d > 0) || (c.op === '<' && d >= 0) || (c.op === '<=' && d > 0);
-      });
-    const inRange = (v: string | number) =>
-      (from === undefined || compare(v, from) >= 0) &&
-      !beyond(v) &&
-      onKey.every((c) => c.op !== '>' || compare(v, key(c)) > 0);
-    const probe = filter;
-    const firstOf = (e: IndexEntry) => e.key[0] as string | number;
+  private indexScan(t: Table, plan: Plan): Address[] {
+    const ix = t.indexes.find((x) => x.name === plan.index)!;
+    const only = plan.node === 'Index Only Scan';
+    const { equal, range } = boundsOf(ix, plan.indexCond);
+    /** Is this key before, inside or after the part of the index that can match? */
+    const position = ({ key }: IndexEntry): number => {
+      const c = compareKeys(key, equal);
+      if (c || !range.length) return c;
+      const v = key[equal.length];
+      if (v === null || range.some((x) => x.op.startsWith('<') && !test(x, v))) return 1;
+      return range.every((x) => test(x, v)) ? 0 : -1;
+    };
+    const inIndex = (e: IndexEntry) =>
+      plan.indexCond.every((c) =>
+        test(c, e.key[ix.cols.findIndex((x) => x.col === c.col && !!x.lower === !!c.lower)]),
+      );
+    const probe = conditionText(plan.indexCond);
+    const rest = conditionText(plan.filter);
+    const primary = ix.unique ? 'the primary key' : `${ix.cols.map(columnText).join(', ')}`;
     this.step(
       'plan-index',
       'Query',
-      'Plan: use the index',
-      `${filter} filters on the primary key, so the planner can use ${ix.name} instead of reading the whole table. (A real planner would often just read a table this small.)`,
+      only ? 'Plan: use only the index' : 'Plan: use the index',
+      `${probe} filters on ${primary}, so the planner can use ${ix.name} instead of reading the whole table.${
+        only
+          ? ' The index also holds every column the query asks for, so it may not need the table at all.'
+          : ''
+      }${rest ? ` It cannot check ${rest}, so that is done on each row afterwards.` : ''} (A real planner would often just read a table this small.)`,
       { probe, index: ix.name },
     );
     const out: Address[] = [];
@@ -625,11 +756,15 @@ class Executor {
         'Index',
         'The index is empty',
         'There is no root page yet, so there is nothing to find.',
+        { index: ix.name },
       );
       return out;
     }
+    const from = range.filter((c) => c.op.startsWith('>')).map((c) => c.value as string | number);
+    const start: Key = [...equal, ...from.sort(compare).slice(-1)];
     let block: number;
-    if (from !== undefined) block = this.descend(ix, lowest([from]), `Look for key ${from}.`, probe).at(-1)!;
+    if (start.length)
+      block = this.descend(ix, lowest(start), `Look for key ${showKey(start)}.`, probe).at(-1)!;
     else {
       block = ix.root;
       while (!ix.nodes[block].leaf) {
@@ -645,10 +780,11 @@ class Executor {
       }
       this.pin(indexKey(ix.name, block));
     }
+    let lastPage = -1;
     for (let first = true; block; first = false) {
       if (!first) this.pin(indexKey(ix.name, block));
       const node = ix.nodes[block];
-      const hits = node.keys.filter((e) => inRange(firstOf(e)));
+      const hits = node.keys.filter(inIndex);
       const addresses = hits.map((h) => `(${h.page},${h.slot})`).join(', ');
       this.step(
         first ? 'read-leaf' : 'next-leaf',
@@ -659,36 +795,72 @@ class Executor {
           : `Leaf block ${block} has no matching entry.`,
         { index: ix.name, pages: [indexKey(ix.name, block)], key: hits[0]?.key, probe },
       );
+      const covered = only ? hits.filter((e) => t.heap[e.page].allVisible) : [];
+      if (covered.length) {
+        const pages = [...new Set(covered.map((e) => e.page))];
+        this.step(
+          'index-only',
+          'Index',
+          'Answer from the index alone',
+          `${covered.length} ${plural(covered.length, 'entry has', 'entries have')} every column the query needs. ${plural(pages.length, 'Page', 'Pages')} ${pages.join(', ')} ${plural(pages.length, 'is', 'are')} marked all-visible, so there is no need to go to the table to check.`,
+          { index: ix.name, pages: [indexKey(ix.name, block)], key: covered[0].key, probe },
+        );
+      }
       for (const e of hits) {
-        this.pin(heapKey(t.name, e.page));
         const found = followChain(this.db, t, e.page, e.slot);
-        const ok = !!found.tuple && this.matches(t, all, found.tuple.values);
+        if (covered.includes(e)) {
+          out.push([found.page, found.slot]);
+          continue;
+        }
+        // The page of the previous row is still at hand, so it is not looked up again.
+        if (e.page !== lastPage) this.pin(heapKey(t.name, e.page));
+        lastPage = e.page;
+        const ok = !!found.tuple && this.matches(t, plan.filter, found.tuple.values);
         const via =
           found.hops.length > 1
             ? `leads along the version chain to slot ${found.slot}, the version you can see`
             : 'leads straight to the visible version';
-        this.step(
-          ok ? 'fetch' : 'fetch-dead',
-          'Table',
-          ok ? 'Fetch the row from the table' : 'Follow the pointer to a dead row',
-          ok
-            ? `Page ${e.page}, slot ${e.slot} ${via}.`
-            : `Key ${showKey(e.key)} still points at (${e.page},${e.slot}), but no matching visible version is there. The index does not know which rows are visible, so the table has to be checked.`,
-          {
-            index: ix.name,
-            pages: [heapKey(t.name, e.page)],
-            rows: found.hops.map(([p, s]) => rowKey(t.name, p, s)),
-            key: e.key,
-            entry: e,
-            probe,
-          },
-        );
-        if (ok) out.push([found.page, found.slot]);
+        const because = only
+          ? ` The index has all the values, but page ${e.page} has changed since the last VACUUM, so the row has to be checked.`
+          : '';
+        const focus = {
+          index: ix.name,
+          pages: [heapKey(t.name, e.page)],
+          rows: found.hops.map(([p, s]) => rowKey(t.name, p, s)),
+          key: e.key,
+          entry: e,
+          probe,
+        };
+        if (ok) {
+          this.step(
+            'fetch',
+            'Table',
+            only ? 'Check the row in the table' : 'Fetch the row from the table',
+            `Page ${e.page}, slot ${e.slot} ${via}.${because}`,
+            focus,
+          );
+          out.push([found.page, found.slot]);
+        } else if (found.tuple)
+          this.step(
+            'fetch-filter',
+            'Table',
+            'Fetch a row that does not match',
+            `The row at (${e.page},${e.slot}) is visible, but ${rest} is not true for it. The index could not know that.`,
+            focus,
+          );
+        else
+          this.step(
+            'fetch-dead',
+            'Table',
+            'Follow the pointer to a dead row',
+            `Key ${showKey(e.key)} still points at (${e.page},${e.slot}), but no visible version is there. The index does not know which rows are visible, so the table has to be checked.`,
+            focus,
+          );
       }
       const last = node.keys.at(-1);
       // Real leaves store an upper bound (the high key), so a search knows when to stop.
       const bound = node.next ? ix.nodes[node.next].keys[0] : undefined;
-      if (!node.next || (last && beyond(firstOf(last))) || (bound && beyond(firstOf(bound)))) break;
+      if (!node.next || (last && position(last) > 0) || (bound && position(bound) > 0)) break;
       block = node.next;
     }
     return out;
@@ -926,7 +1098,7 @@ class Executor {
         rows: dead.map(([p, s]) => rowKey(t.name, p, s)),
       },
     );
-    if (!dead.length) return;
+    if (!dead.length) return this.markVisible(t);
     const plan = t.heap.map((_, p) => this.planPage(t, p));
     const gone = new Set(plan.flatMap((x, p) => x.unindexed.map((s) => `${p},${s}`)));
     for (const ix of t.indexes) if (ix.root) this.vacuumIndex(ix, gone);
@@ -954,6 +1126,25 @@ class Executor {
       { pages: touched.map((p) => heapKey(t.name, p)) },
     );
     this.truncate(t);
+    this.markVisible(t);
+  }
+
+  /** Remember which pages hold only rows that everyone can see. */
+  private markVisible(t: Table) {
+    const marked = t.heap.flatMap((page, p) => (page.allVisible ? [] : [p]));
+    if (!marked.length) return;
+    for (const p of marked) {
+      t.heap[p].allVisible = true;
+      this.log('Heap2/VISIBLE', `${t.name} page ${p}`);
+    }
+    this.step(
+      'vacuum-visible',
+      'Table',
+      'Mark clean pages as all-visible',
+      `${marked.length} ${plural(marked.length, 'page holds', 'pages hold')} only rows that everyone can see. PostgreSQL notes this in a small extra file, the visibility map. A query that finds all it needs in an index can then skip these pages.`,
+      { pages: marked.map((p) => heapKey(t.name, p)) },
+      true,
+    );
   }
 
   /** Decide what happens to each slot of a page: redirect it, free it, or leave it alone. */
