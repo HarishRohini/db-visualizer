@@ -5,7 +5,12 @@ import {
   compareKeys,
   encodeRow,
   fits,
+  chainOf,
   followChain,
+  horizon,
+  isRemovable,
+  isRunning,
+  takeSnapshot,
   formatLsn,
   heapKey,
   indexKey,
@@ -23,6 +28,7 @@ import { boundsOf, choosePlan, columnText, columnValue, conditionText, explain, 
 import { parse, type Condition, type Statement } from './sql';
 import type {
   Address,
+  Cursor,
   Frame,
   Index,
   IndexEntry,
@@ -35,7 +41,9 @@ import type {
   PgZone,
   Plan,
   PlanLine,
+  Session,
   Slot,
+  Snapshot,
   Table,
   Tuple,
   Value,
@@ -59,10 +67,21 @@ export const emptyDb = (): PgDb => ({
   flushed: 0x01a2b000,
   nextXid: 740,
   aborted: {},
+  sessions: {},
 });
 
 function fail(message: string): never {
   throw new Error(message);
+}
+/** Thrown when a statement has to wait for another transaction to end. */
+class Blocked extends Error {
+  constructor(
+    readonly xid: number,
+    readonly focus: PgFocus,
+    readonly what: string,
+  ) {
+    super('waiting');
+  }
 }
 class DuplicateKey extends Error {
   constructor(
@@ -76,6 +95,7 @@ class DuplicateKey extends Error {
   }
 }
 
+const newCursor = (items: Cursor['items']): Cursor => ({ items, i: 0, placed: null, indexed: 0, done: 0 });
 const plural = (n: number, one: string, many = one + 's') => (n === 1 ? one : many);
 const pkIndex = (t: Table) => t.cols.findIndex((c) => c.pk);
 /** Sorts before every real entry with the same key. */
@@ -94,6 +114,23 @@ export function run(base: PgDb, sql: string, options: RunOptions = {}): PgRun {
   return new Executor(base, sql, options.snapshots !== false).execute();
 }
 
+/** Run a statement in a session, written as `A: UPDATE …`. Statements in other sessions may go on because of it. */
+export function runInSession(base: PgDb, command: string, options: RunOptions = {}): PgRun {
+  const [, name, sql] =
+    command.match(/^([A-Z]): ?([^]*)$/) ?? fail('start with the session, as in "A: BEGIN"');
+  return new Executor(base, sql, options.snapshots !== false).executeIn(name);
+}
+
+const newSession = (name: string): Session => ({
+  name,
+  block: 'none',
+  level: 'read committed',
+  xid: 0,
+  snapshot: null,
+  waiting: null,
+  output: [],
+});
+
 class Executor {
   private db: PgDb;
   private steps: PgStep[] = [];
@@ -108,6 +145,10 @@ class Executor {
   private wrote: string[] = [];
   private removed = 0;
   private heapFetches = 0;
+  /** The session this runs in, if it has a name. */
+  private me: Session | null = null;
+  private snapshot: Snapshot | undefined;
+  private cursor: Cursor | null = null;
 
   constructor(
     private base: PgDb,
@@ -129,6 +170,328 @@ class Executor {
       this.abort(e as Error);
     }
     return { command: this.sql, before: this.base, db: this.db, steps: this.steps, result, error };
+  }
+
+  /* ---------- sessions ---------- */
+
+  executeIn(name: string): PgRun {
+    const rejected = (error: string): PgRun => ({
+      command: this.sql,
+      before: this.base,
+      db: this.base,
+      steps: [],
+      result: null,
+      error,
+    });
+    let q: Statement;
+    try {
+      q = parse(this.sql);
+    } catch (e) {
+      return rejected((e as Error).message);
+    }
+    const { db } = this;
+    const me = (db.sessions[name] ??= newSession(name));
+    if (me.waiting) return rejected(`Session ${name} is waiting. It cannot run anything until that is over.`);
+    if (
+      ['create', 'create-index', 'drop-index'].includes(q.type) &&
+      Object.values(db.sessions).some((s) => s.block !== 'none' || s.waiting)
+    )
+      return rejected('Here, tables and indexes can only change while no transaction is open.');
+    const { result, error } = this.attempt(me, this.sql, q);
+    // Whoever waited for a transaction that has ended can go on now.
+    for (;;) {
+      const next = Object.values(db.sessions).find((s) => s.waiting && !isRunning(db, s.waiting.xid));
+      if (!next) break;
+      const { sql, cursor } = next.waiting!;
+      this.attempt(next, sql, parse(sql), cursor);
+    }
+    return { command: this.sql, before: this.base, db, steps: this.steps, result, error };
+  }
+
+  /** Run a statement, or the rest of it, until it is done, fails or has to wait. */
+  private attempt(me: Session, sql: string, q: Statement, resume: Cursor | null = null) {
+    this.me = me;
+    this.xid = me.xid;
+    this.cursor = resume;
+    this.incoming = undefined;
+    this.table = null;
+    this.visited.clear();
+    let result: QueryResult | null = null;
+    let error: string | null = null;
+    if (resume) {
+      const xid = me.waiting!.xid;
+      me.waiting = null;
+      this.snapshot = me.snapshot!;
+      this.step(
+        'resume',
+        'Query',
+        `Session ${me.name} goes on`,
+        `Transaction ${xid} has ${this.db.aborted[xid] ? 'been undone' : 'committed'}, so the wait is over. The UPDATE, INSERT or DELETE of session ${me.name} picks up where it stopped.`,
+      );
+    } else me.output.push({ sql, reply: '' });
+    const line = me.output.at(-1)!;
+    line.tone = undefined;
+    try {
+      if (me.block === 'failed' && q.type !== 'commit' && q.type !== 'rollback') {
+        error = 'current transaction is aborted, commands ignored until end of transaction block';
+        this.step(
+          'ignored',
+          'Query',
+          'Not until you roll back',
+          'An earlier error ended this transaction. It ignores everything until ROLLBACK or COMMIT, and both undo it.',
+        );
+      } else {
+        if (['select', 'insert', 'update', 'delete', 'explain'].includes(q.type) && !resume) {
+          // READ COMMITTED looks again for every statement, REPEATABLE READ only once.
+          if (me.level === 'read committed' || me.block === 'none' || !me.snapshot)
+            me.snapshot = takeSnapshot(this.db, me.xid);
+          this.snapshot = me.snapshot;
+        }
+        if (q.type === 'vacuum' && me.block === 'open') fail('VACUUM cannot run inside a transaction block');
+        result = this.dispatch(q);
+        line.reply = this.replyTo(q, result);
+      }
+    } catch (e) {
+      if (e instanceof Blocked && !this.isDeadlock(e.xid)) {
+        me.waiting = { xid: e.xid, sql, cursor: this.cursor! };
+        const holder = Object.values(this.db.sessions).find((s) => s.xid === e.xid)!;
+        line.reply = `waiting for transaction ${e.xid} …`;
+        line.tone = 'wait';
+        this.step(
+          'wait',
+          'Query',
+          `Session ${me.name} has to wait`,
+          `${e.what} It cannot know yet whether that will count, so it waits until session ${holder.name} commits or rolls back.`,
+          e.focus,
+        );
+      } else {
+        error = e instanceof Blocked ? 'deadlock detected' : (e as Error).message;
+        this.failTransaction(me, e as Error, error);
+      }
+    }
+    if (error) Object.assign(line, { reply: `ERROR: ${error}`, tone: 'error' });
+    else if (result) line.rows = result;
+    if (!me.waiting) {
+      if (me.block !== 'open') this.endTransaction(me);
+      else if (me.level === 'read committed') me.snapshot = null;
+    }
+    // The reply belongs to the picture of the last step.
+    const last = this.steps.at(-1);
+    if (last && this.snapshots) last.db = structuredClone(this.db);
+    return { result, error };
+  }
+
+  /** Would waiting for this transaction close a circle? */
+  private isDeadlock(xid: number): boolean {
+    for (let at = xid; at;) {
+      if (at === this.xid) return true;
+      at = Object.values(this.db.sessions).find((s) => s.xid === at)?.waiting?.xid ?? 0;
+    }
+    return false;
+  }
+
+  private endTransaction(me: Session) {
+    me.xid = 0;
+    me.snapshot = null;
+  }
+
+  private failTransaction(me: Session, e: Error, message: string) {
+    const { block, xid } = me;
+    if (xid) {
+      this.db.aborted[xid] = true;
+      this.log('Transaction/ABORT', `xid ${xid}`, 40);
+    }
+    this.endTransaction(me);
+    if (block === 'open') me.block = 'failed';
+    this.incoming = undefined;
+    const undone = xid
+      ? `Everything transaction ${xid} did is undone: the rows it wrote stay on their pages, but nobody will ever see them.`
+      : 'It had not changed anything yet.';
+    this.step(
+      e instanceof Blocked ? 'deadlock' : 'fail',
+      'Query',
+      e instanceof Blocked ? 'Deadlock' : 'The statement fails',
+      (e instanceof Blocked
+        ? `${e.what} But that session is already waiting for this one. Neither could ever go on, so PostgreSQL ends one of them. `
+        : `${message[0].toUpperCase()}${message.slice(1)}. `) +
+        (block === 'open' ? 'An error ends the whole transaction, not only this statement. ' : '') +
+        undone,
+      e instanceof Blocked
+        ? e.focus
+        : e instanceof DuplicateKey
+          ? { pages: [indexKey(e.index.name, e.block)], key: e.key, index: e.index.name }
+          : {},
+    );
+  }
+
+  private replyTo(q: Statement, result: QueryResult | null): string {
+    const n = this.cursor?.done ?? 0;
+    switch (q.type) {
+      case 'select':
+        return `${result!.rows.length} ${plural(result!.rows.length, 'row')}`;
+      case 'insert':
+        return `INSERT 0 ${n}`;
+      case 'update':
+        return `UPDATE ${n}`;
+      case 'delete':
+        return `DELETE ${n}`;
+      case 'commit':
+        return this.steps.at(-1)?.kind === 'rollback' ? 'ROLLBACK' : 'COMMIT';
+      default:
+        return q.type.replace('-', ' ').toUpperCase();
+    }
+  }
+
+  private beginBlock(q: Extract<Statement, { type: 'begin' }>) {
+    const me =
+      this.me ?? fail('transactions are on the page Two sessions. Here every statement commits by itself');
+    if (me.block !== 'none') fail('there is already a transaction in progress');
+    me.block = 'open';
+    me.level = q.level ?? 'read committed';
+    this.step(
+      'begin',
+      'Query',
+      `Session ${me.name} starts a transaction`,
+      me.level === 'read committed'
+        ? 'From now on nothing counts until COMMIT. Each statement will still see what others have committed in the meantime. A transaction number follows with the first change.'
+        : 'From now on nothing counts until COMMIT. The first statement takes a snapshot, and every later one sees exactly the same data. A transaction number follows with the first change.',
+    );
+  }
+
+  private endBlock(keep: boolean) {
+    const me =
+      this.me ?? fail('transactions are on the page Two sessions. Here every statement commits by itself');
+    if (me.block === 'none') fail('there is no transaction in progress');
+    const failed = me.block === 'failed';
+    const { xid } = me;
+    me.block = 'none';
+    // Ended before the step is recorded, so that the picture shows what others can see from now on.
+    this.endTransaction(me);
+    if (keep && !failed && xid) return this.commit();
+    if (xid) {
+      this.db.aborted[xid] = true;
+      this.log('Transaction/ABORT', `xid ${xid}`, 40);
+    }
+    if (keep && !failed)
+      this.step(
+        'commit-nothing',
+        'Query',
+        'Commit',
+        'This transaction only read, so there is nothing to write to the log.',
+      );
+    else
+      this.step(
+        'rollback',
+        'Log',
+        failed && keep ? 'COMMIT becomes ROLLBACK' : 'Roll back',
+        xid
+          ? `Transaction ${xid} is marked as failed. Nothing is changed back: its row versions stay where they are and simply never count.`
+          : failed
+            ? 'The transaction had already failed, so there was nothing left to save.'
+            : 'The transaction had not changed anything.',
+      );
+  }
+
+  /** Transactions get their number when they first change something. */
+  private takeXid() {
+    if (this.xid && this.me) return;
+    this.xid = this.db.nextXid++;
+    if (!this.me) return;
+    this.me.xid = this.xid;
+    if (this.snapshot) this.snapshot.own = this.xid;
+  }
+
+  /** The same after an UPDATE or DELETE, which may have found that there was nothing left to change. */
+  private finishChange() {
+    if (this.cursor!.done) this.finishStatement();
+    else this.step('no-match', 'Query', 'Nothing to change', 'No row was left to change.');
+  }
+
+  /** Commit, unless the statement is part of a longer transaction. */
+  private finishStatement() {
+    this.incoming = undefined;
+    if (this.me?.block !== 'open') {
+      if (this.me) this.endTransaction(this.me);
+      return this.commit();
+    }
+    this.step(
+      'uncommitted',
+      'Query',
+      'Done, but not committed',
+      `The change is on its page, stamped with transaction ${this.xid}. That transaction is still running, so nobody else counts it yet.`,
+      {},
+      true,
+    );
+  }
+
+  /**
+   * Make sure nobody else is changing a row, and find its newest version. Returns null if there is nothing left to
+   * change.
+   */
+  private lockRow(t: Table, from: Address, conditions: Condition[]): Address | null {
+    let [page, slot] = from;
+    for (;;) {
+      const row = t.heap[page].slots[slot - 1] as Tuple;
+      const other = row.xmax;
+      const focus = { pages: [heapKey(t.name, page)], rows: [rowKey(t.name, page, slot)] };
+      if (!other || this.db.aborted[other] || other === this.xid) {
+        if (this.matches(t, conditions, row.values)) return [page, slot];
+        this.step(
+          'recheck-miss',
+          'Table',
+          'The newest version no longer matches',
+          `The WHERE condition is checked again on the newest version, and it is no longer true. The row is left alone.`,
+          focus,
+        );
+        return null;
+      }
+      if (isRunning(this.db, other)) {
+        this.cursor!.items[this.cursor!.i] = [page, slot];
+        const holder = Object.values(this.db.sessions).find((s) => s.xid === other)!;
+        throw new Blocked(
+          other,
+          focus,
+          `The row at (${page},${slot}) carries xmax ${other}: session ${holder.name} has already changed it, but has not committed.`,
+        );
+      }
+      const [toPage, toSlot] = row.ctid;
+      const deleted = toPage === page && toSlot === slot;
+      if (this.me?.level === 'repeatable read' && this.me.block === 'open')
+        fail(`could not serialize access due to concurrent ${deleted ? 'delete' : 'update'}`);
+      if (deleted) {
+        this.step(
+          'gone',
+          'Table',
+          'The row is gone',
+          `Transaction ${other} has deleted it, so there is nothing left to change.`,
+          focus,
+        );
+        return null;
+      }
+      [page, slot] = [toPage, toSlot];
+      this.pin(heapKey(t.name, page));
+      this.step(
+        'newest',
+        'Table',
+        'Go to the newest version',
+        `Transaction ${other} has replaced the row, so session ${this.me!.name} moves on to the new version at (${page},${slot}) and works with its values. That way neither change is lost.`,
+        { pages: [heapKey(t.name, page)], rows: [rowKey(t.name, page, slot)] },
+      );
+    }
+  }
+
+  /** Add the current row version to every index that does not know it yet. */
+  private indexPlaced(t: Table, values: Value[]) {
+    const c = this.cursor!;
+    const [page, slot] = c.placed!;
+    for (; c.indexed < t.indexes.length; c.indexed++) {
+      const ix = t.indexes[c.indexed];
+      this.insertEntry(t, ix, { key: keyOf(t, ix, values), page, slot });
+    }
+  }
+
+  private nextItem() {
+    Object.assign(this.cursor!, { i: this.cursor!.i + 1, placed: null, indexed: 0 });
   }
 
   private dispatch(q: Statement): QueryResult | null {
@@ -155,6 +518,13 @@ class Executor {
         return null;
       case 'delete':
         this.remove(q);
+        return null;
+      case 'begin':
+        this.beginBlock(q);
+        return null;
+      case 'commit':
+      case 'rollback':
+        this.endBlock(q.type === 'commit');
         return null;
       case 'checkpoint':
         this.checkpoint();
@@ -195,6 +565,7 @@ class Executor {
       looked: [...this.looked],
       wrote: [...this.wrote],
       buffers: [...new Set(this.buffers)],
+      ...(this.me && { session: this.me.name }),
       db: this.snapshots ? structuredClone(this.db) : this.db,
     });
     this.buffers = [];
@@ -503,10 +874,17 @@ class Executor {
       this.rowSize(t, checked);
       return checked;
     });
-    this.xid = this.db.nextXid++;
-    for (const values of rows) {
-      const size = this.rowSize(t, values);
+    const c = (this.cursor ??= newCursor(rows));
+    this.takeXid();
+    for (; c.i < c.items.length; this.nextItem()) {
+      const values = rows[c.i];
       this.incoming = values;
+      if (c.placed) {
+        this.indexPlaced(t, values);
+        c.done++;
+        continue;
+      }
+      const size = this.rowSize(t, values);
       this.step(
         'arrive',
         'Query',
@@ -515,10 +893,11 @@ class Executor {
         {},
         true,
       );
-      const [page, slot] = this.storeRow(t, values, size);
-      for (const ix of t.indexes) this.insertEntry(t, ix, { key: keyOf(t, ix, values), page, slot });
+      c.placed = this.storeRow(t, values, size);
+      this.indexPlaced(t, values);
+      c.done++;
     }
-    this.commit();
+    this.finishStatement();
   }
 
   private storeRow(t: Table, values: Value[], size: number): Address {
@@ -659,13 +1038,22 @@ class Executor {
         },
       };
     });
-    const hits = this.scan(t, this.plan(t, q));
-    if (!hits.length) {
+    const c = (this.cursor ??= newCursor(this.scan(t, this.plan(t, q))));
+    if (!c.items.length) {
       this.step('no-match', 'Query', 'Nothing to update', 'No visible row matched.');
       return;
     }
-    this.xid = this.db.nextXid++;
-    for (const [page, slot] of hits) {
+    for (; c.i < c.items.length; this.nextItem()) {
+      if (c.placed) {
+        const [p, s] = c.placed;
+        this.indexPlaced(t, (t.heap[p].slots[s - 1] as Tuple).values);
+        c.done++;
+        continue;
+      }
+      const locked = this.lockRow(t, c.items[c.i] as Address, q.where);
+      if (!locked) continue;
+      this.takeXid();
+      const [page, slot] = locked;
       const old = t.heap[page].slots[slot - 1] as Tuple;
       const values = [...old.values];
       for (const s of setters) values[s.to] = s.next(old.values);
@@ -707,22 +1095,27 @@ class Executor {
           rows: [rowKey(t.name, page, slot), rowKey(t.name, target, to)],
         },
       );
-      if (!hot)
-        for (const ix of t.indexes)
-          this.insertEntry(t, ix, { key: keyOf(t, ix, values), page: target, slot: to });
+      if (!hot) {
+        c.placed = [target, to];
+        this.indexPlaced(t, values);
+      }
+      c.done++;
     }
-    this.commit();
+    this.finishChange();
   }
 
   private remove(q: Extract<Statement, { type: 'delete' }>) {
     const t = this.getTable(q.table);
-    const hits = this.scan(t, this.plan(t, q));
-    if (!hits.length) {
+    const c = (this.cursor ??= newCursor(this.scan(t, this.plan(t, q))));
+    if (!c.items.length) {
       this.step('no-match', 'Query', 'Nothing to delete', 'No visible row matched.');
       return;
     }
-    this.xid = this.db.nextXid++;
-    for (const [page, slot] of hits) {
+    for (; c.i < c.items.length; this.nextItem()) {
+      const locked = this.lockRow(t, c.items[c.i] as Address, q.where);
+      if (!locked) continue;
+      this.takeXid();
+      const [page, slot] = locked;
       const row = t.heap[page].slots[slot - 1] as Tuple;
       Object.assign(row, { xmax: this.xid, hotUpdated: false, ctid: [page, slot] as Address });
       this.touch(t, page);
@@ -734,8 +1127,9 @@ class Executor {
         `The only change is a stamp: xmax becomes ${this.xid}. The row’s ${row.size} bytes stay on the page and its index entry stays in the leaf. No space is freed until VACUUM.`,
         { pages: [heapKey(t.name, page)], rows: [rowKey(t.name, page, slot)] },
       );
+      c.done++;
     }
-    this.commit();
+    this.finishChange();
   }
 
   private checkpoint() {
@@ -870,7 +1264,7 @@ class Executor {
         );
       }
       for (const e of hits) {
-        const found = followChain(this.db, t, e.page, e.slot);
+        const found = followChain(this.db, t, e.page, e.slot, this.snapshot);
         if (covered.includes(e)) {
           out.push([found.page, found.slot]);
           continue;
@@ -947,16 +1341,16 @@ class Executor {
     t.heap.forEach((page, p) => {
       this.pin(heapKey(t.name, p));
       const live = page.slots.flatMap((s, i) =>
-        isVisible(this.db, s) ? [{ slot: i + 1, values: s.values }] : [],
+        isVisible(this.db, s, this.snapshot) ? [{ slot: i + 1, values: s.values }] : [],
       );
       const hits = live.filter((r) => this.matches(t, conditions, r.values));
-      const dead = page.slots.filter((s) => isTuple(s) && !isVisible(this.db, s)).length;
+      const dead = page.slots.filter((s) => isTuple(s) && !isVisible(this.db, s, this.snapshot)).length;
       this.removed += live.length - hits.length;
       this.step(
         'read-page',
         'Table',
         `Read page ${p}`,
-        `${live.length} visible ${plural(live.length, 'row')} checked, ${hits.length} matched.${dead ? ` The scan also stepped over ${dead} dead ${plural(dead, 'version')}: that is the cost of bloat.` : ''}`,
+        `${live.length} visible ${plural(live.length, 'row')} checked, ${hits.length} matched.${!dead ? '' : this.me ? ` The scan stepped over ${dead} ${plural(dead, 'version')} that session ${this.me.name} cannot see.` : ` The scan also stepped over ${dead} dead ${plural(dead, 'version')}: that is the cost of bloat.`}`,
         {
           pages: [heapKey(t.name, p)],
           rows: hits.map((r) => rowKey(t.name, p, r.slot)),
@@ -1003,10 +1397,21 @@ class Executor {
     for (; block; block = ix.nodes[block].next) {
       const { keys } = ix.nodes[block];
       if (keys[0] && compareKeys(keys[0].key, key) > 0) return;
-      const clash = keys.some(
-        (e) => !compareKeys(e.key, key) && followChain(this.db, t, e.page, e.slot).tuple,
-      );
-      if (clash) throw new DuplicateKey(ix, block, key);
+      for (const e of keys.filter((k) => !compareKeys(k.key, key)))
+        for (const { tuple } of chainOf(this.db, t, e.page, e.slot).versions) {
+          const { xmin, xmax } = tuple;
+          const { aborted } = this.db;
+          if (aborted[xmin]) continue;
+          // Not only what this session can see counts, but also what others are about to commit.
+          const others = [xmin, xmax].find((x) => x !== this.xid && !aborted[x] && isRunning(this.db, x));
+          if (others)
+            throw new Blocked(
+              others,
+              { index: ix.name, pages: [indexKey(ix.name, block)], key, entry: e },
+              `Key ${showKey(key)} is already in the index, and transaction ${others} is still working on that row.`,
+            );
+          if (!xmax || aborted[xmax]) throw new DuplicateKey(ix, block, key);
+        }
     }
   }
 
@@ -1148,20 +1553,34 @@ class Executor {
 
   private vacuum(t: Table) {
     this.table = t.name;
-    const dead = t.heap.flatMap((page, p) =>
-      page.slots.flatMap((s, i) => (isTuple(s) && !isVisible(this.db, s) ? [[p, i + 1] as Address] : [])),
+    const oldest = horizon(this.db);
+    const old = t.heap.flatMap((page, p) =>
+      page.slots.flatMap((s, i) =>
+        isRemovable(this.db, s, Infinity)
+          ? [{ at: [p, i + 1] as Address, free: isRemovable(this.db, s, oldest) }]
+          : [],
+      ),
     );
+    const dead = old.filter((x) => x.free).map((x) => x.at);
+    const kept = old.length - dead.length;
+    const holder = Object.values(this.db.sessions).find((s) => s.xid || s.snapshot);
+    const keeps =
+      kept && holder
+        ? ` ${kept} old ${plural(kept, 'version has', 'versions have')} to stay: session ${holder.name} has had a transaction open since before ${plural(kept, 'it was', 'they were')} replaced, and might still need to see ${plural(kept, 'it', 'them')}.`
+        : '';
     t.heap.forEach((_, p) => this.pin(heapKey(t.name, p)));
     this.step(
       'vacuum-scan',
       'Table',
       `Scan ${t.name} for dead versions`,
-      dead.length
+      (dead.length
         ? `${dead.length} row ${plural(dead.length, 'version is', 'versions are')} invisible to every transaction and can go.`
-        : 'No dead versions here, so there is nothing to clean up.',
+        : kept
+          ? 'Nothing can be cleaned up.'
+          : 'No dead versions here, so there is nothing to clean up.') + keeps,
       {
-        pages: [...new Set(dead.map(([p]) => heapKey(t.name, p)))],
-        rows: dead.map(([p, s]) => rowKey(t.name, p, s)),
+        pages: [...new Set(old.map(({ at: [p] }) => heapKey(t.name, p)))],
+        rows: old.map(({ at: [p, s] }) => rowKey(t.name, p, s)),
       },
     );
     if (!dead.length) return this.markVisible(t);
@@ -1197,7 +1616,10 @@ class Executor {
 
   /** Remember which pages hold only rows that everyone can see. */
   private markVisible(t: Table) {
-    const marked = t.heap.flatMap((page, p) => (page.allVisible ? [] : [p]));
+    const oldest = horizon(this.db);
+    const { aborted } = this.db;
+    const everyone = (s: Slot) => !isTuple(s) || (s.xmin < oldest && (!s.xmax || aborted[s.xmax]));
+    const marked = t.heap.flatMap((page, p) => (!page.allVisible && page.slots.every(everyone) ? [p] : []));
     if (!marked.length) return;
     for (const p of marked) {
       t.heap[p].allVisible = true;
@@ -1221,15 +1643,21 @@ class Executor {
     const { slots } = t.heap[p];
     slots.forEach((s: Slot, i) => {
       if (s.kind === 'unused' || (isTuple(s) && s.heapOnly)) return;
-      const end = followChain(this.db, t, p, i + 1);
-      if (!end.tuple) {
+      // Everything before the last version that can go, can go as well.
+      const { versions } = chainOf(this.db, t, p, i + 1);
+      const end = versions[versions.findLastIndex((v) => isRemovable(this.db, v.tuple)) + 1];
+      if (!end) {
         unindexed.push(i + 1);
         unused.push(i + 1);
       } else if (end.slot !== i + 1) redirects.push([i + 1, end.slot]);
+      for (const v of versions) {
+        if (v === end) break;
+        if (v.slot !== i + 1) unused.push(v.slot);
+      }
     });
     slots.forEach((s, i) => {
-      const kept = redirects.some(([from]) => from === i + 1) || unused.includes(i + 1);
-      if (isTuple(s) && !isVisible(this.db, s) && !kept) unused.push(i + 1);
+      const done = redirects.some(([from]) => from === i + 1) || unused.includes(i + 1);
+      if (isRemovable(this.db, s) && !done) unused.push(i + 1);
     });
     return { redirects, unused, unindexed };
   }

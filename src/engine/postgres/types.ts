@@ -1,4 +1,4 @@
-import type { Run, StepBase } from '../types';
+import type { QueryResult, Run, StepBase } from '../types';
 import type { Condition } from './sql';
 
 export type Value = number | string | null;
@@ -103,6 +103,40 @@ export interface WalRecord {
   info: string;
 }
 
+/** Which transactions count as finished. Taken once, so that later commits do not change what a query sees. */
+export interface Snapshot {
+  /** The transaction that is looking. It always sees its own changes. */
+  own: number;
+  /** Numbers from here on had not been given out yet. */
+  next: number;
+  running: number[];
+}
+
+/** How far an INSERT, UPDATE or DELETE has come. Plain data, so a waiting statement can go on later. */
+export interface Cursor {
+  /** Row addresses, or the rows to insert. */
+  items: (Address | Value[])[];
+  i: number;
+  /** The new version of the current row, once it is on its page. */
+  placed: Address | null;
+  /** How many indexes know about it. */
+  indexed: number;
+  done: number;
+}
+
+export type IsolationLevel = 'read committed' | 'repeatable read';
+export interface Session {
+  name: string;
+  block: 'none' | 'open' | 'failed';
+  level: IsolationLevel;
+  /** Only given out when the transaction first changes something. */
+  xid: number;
+  snapshot: Snapshot | null;
+  /** Set while a statement waits for another transaction to end. */
+  waiting: { xid: number; sql: string; cursor: Cursor } | null;
+  output: { sql: string; reply: string; rows?: QueryResult; tone?: 'error' | 'wait' }[];
+}
+
 export interface PgDb {
   classes: { name: string; kind: 'table' | 'index' }[];
   attributes: { table: string; name: string; type: ColumnType }[];
@@ -116,6 +150,8 @@ export interface PgDb {
   flushed: number;
   nextXid: number;
   aborted: Record<number, true>;
+  /** Only filled on the page with two sessions. Without a name, every statement is its own transaction. */
+  sessions: Record<string, Session>;
 }
 
 export type PgZone = 'Query' | 'Catalog' | 'Index' | 'Table' | 'Log' | 'Disk';
@@ -160,5 +196,7 @@ export interface PgStep extends StepBase<PgDb>, PgFocus {
   looked: string[];
   wrote: string[];
   buffers: string[];
+  /** Which session is doing this. */
+  session?: string;
 }
 export type PgRun = Run<PgDb, PgStep>;

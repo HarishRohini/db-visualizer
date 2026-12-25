@@ -6,9 +6,10 @@
  * It needs psql, the pageinspect extension and the right to create a database. Everything happens in a database
  * of its own, which is dropped afterwards. All data stays on one page, because real pages are 32 times larger.
  */
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { inspect } from '../../pages/postgres/inspect';
+import { finalRows, randomScript, transcript } from './script';
 import { emptyDb, encodeRow, isTuple, PAGE_SIZE, run, TUPLE_HEADER, type PgDb } from '.';
 
 const DATABASE = 'db_visualizer_check';
@@ -82,13 +83,16 @@ const simulate = (statements: string[]) =>
 const replay = (statements: string[]) =>
   real(['drop table if exists users', CREATE, ...statements].join(';\n') + ';');
 
-describe.skipIf(!process.env.DATABASE_CHECK)('the simulation against a real server', () => {
+const enabled = !!process.env.DATABASE_CHECK;
+if (enabled) {
   beforeAll(() => {
     psql('postgres', `drop database if exists ${DATABASE};\ncreate database ${DATABASE};`);
     real('create extension pageinspect;');
   });
   afterAll(() => void psql('postgres', `drop database ${DATABASE};`));
+}
 
+describe.skipIf(!enabled)('the simulation against a real server', () => {
   describe.each(Object.entries(SCRIPTS))('%s', (_, statements) => {
     let db: PgDb;
     beforeAll(() => {
@@ -212,4 +216,82 @@ it('the scripts for the comparison run here too', () => {
     expect(db.tables.users.heap).toHaveLength(1);
     expect(db.tables.users.heap[0].slots.some(isTuple)).toBe(true);
   }
+});
+
+/** One open connection that takes a statement at a time. */
+function connect(schema: string) {
+  const p = spawn('psql', ['-X', '-q', '-At', '-F', '|', '-d', DATABASE], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  let text = '';
+  let sent = 0;
+  let changed = () => {};
+  const listen = (chunk: Buffer) => {
+    text += chunk;
+    changed();
+  };
+  p.stdout.on('data', listen);
+  p.stderr.on('data', listen);
+  const answered = () => text.includes(`<${sent}>`);
+  const send = (sql: string) => p.stdin.write(`${sql};\n\\echo <${++sent}>\n`);
+  /** Wait for the answer, or until it is clear that the statement is blocked. */
+  const settle = async (ms: number) => {
+    const until = Date.now() + ms;
+    while (!answered() && Date.now() < until)
+      await new Promise<void>((done) => {
+        const timer = setTimeout(done, until - Date.now());
+        changed = () => (clearTimeout(timer), done());
+      });
+    return answered();
+  };
+  p.stdin.write('\\set VERBOSITY terse\n\\set QUIET off\n');
+  send(`set search_path = ${schema}; set deadlock_timeout = '10ms'; set client_min_messages = error`);
+  return {
+    send,
+    settle,
+    /** What was printed since the setup, in the form that the simulation uses. */
+    lines: () =>
+      text
+        .slice(text.indexOf('<1>') + 3)
+        .split(/<\d+>\n/)
+        .flatMap((answer) => {
+          const all = answer.split('\n').filter(Boolean);
+          const rows = all.filter((l) => /^\d+\|/.test(l)).sort();
+          const rest = all.filter((l) => !/^\d+\|/.test(l));
+          return [...rows, ...rest];
+        })
+        .map((l) => l.replace(/^psql:<stdin>:\d+: /, '').replace(/^ERROR: +/, 'ERROR: '))
+        .filter((l) => !/^SET$/.test(l)),
+    end: () => p.stdin.end(),
+  };
+}
+
+describe.skipIf(!enabled)('two sessions, compared with PostgreSQL', () => {
+  const run = async (seed: number) => {
+    const { commands, states, db } = randomScript(seed, 40);
+    const schema = `s${seed}`;
+    real(`create schema ${schema}`);
+    const sessions = { A: connect(schema), B: connect(schema) };
+    for (const [i, command] of commands.entries()) {
+      const name = command[0] as 'A' | 'B';
+      const said = `seed ${seed}: ${commands.slice(2, i + 1).join('; ')}`;
+      sessions[name].send(command.slice(3));
+      for (const n of [name, name === 'A' ? 'B' : 'A'] as const) {
+        const waits = !!states[i].sessions[n]?.waiting;
+        expect(await sessions[n].settle(waits ? 60 : 5000), said).toBe(!waits);
+      }
+    }
+    const strip = (l: string[]) => l.map((x) => (x === 'CREATE' ? 'CREATE TABLE' : x));
+    for (const n of ['A', 'B'] as const) {
+      const mine = strip(transcript(db, n).filter((l) => !/^\d+ rows?$/.test(l)));
+      expect(mine, `seed ${seed}: ${commands.join('; ')}`).toEqual(sessions[n].lines());
+      sessions[n].end();
+    }
+    expect(finalRows(db)).toEqual(real(`select * from ${schema}.users`).sort());
+  };
+  it('random scripts give the same answers, waits and errors', { timeout: 60000 }, async () => {
+    const seeds = Array.from({ length: 120 }, (_, i) => i + 1);
+    // A few at a time: waiting is decided by the clock, so the machine must not be busy.
+    for (let i = 0; i < seeds.length; i += 6) await Promise.all(seeds.slice(i, i + 6).map(run));
+  });
 });

@@ -1,4 +1,4 @@
-import type { Column, IndexColumn, Value } from './types';
+import type { Column, IndexColumn, IsolationLevel, Value } from './types';
 
 export type Comparison = '=' | '<>' | '<' | '>' | '<=' | '>=';
 export interface Condition extends IndexColumn {
@@ -17,6 +17,9 @@ export type Statement =
   | { type: 'update'; table: string; set: Assignment[]; where: Condition[] }
   | { type: 'delete'; table: string; where: Condition[] }
   | { type: 'vacuum'; table: string | null }
+  | { type: 'begin'; level: IsolationLevel | null }
+  | { type: 'commit' }
+  | { type: 'rollback' }
   | { type: 'checkpoint' };
 
 type Token =
@@ -214,6 +217,19 @@ export function parse(sql: string): Statement {
     need('from');
     out = { type: 'delete', table: name(), where: where() };
   } else if (eat('vacuum')) out = { type: 'vacuum', table: peek() ? name() : null };
+  else if (eat('begin')) {
+    let level: IsolationLevel | null = null;
+    eat('transaction');
+    if (eat('isolation')) {
+      need('level');
+      if (eat('repeatable')) level = 'repeatable read';
+      else if (eat('read')) level = 'read committed';
+      else fail('use READ COMMITTED or REPEATABLE READ');
+      need(level === 'repeatable read' ? 'read' : 'committed');
+    }
+    out = { type: 'begin', level };
+  } else if (eat('commit')) out = { type: 'commit' };
+  else if (eat('rollback')) out = { type: 'rollback' };
   else if (eat('checkpoint')) out = { type: 'checkpoint' };
   else
     fail(

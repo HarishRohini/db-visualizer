@@ -1,4 +1,16 @@
-import type { Address, Column, HeapPage, IndexEntry, Key, PgDb, Slot, Table, Tuple, Value } from './types';
+import type {
+  Address,
+  Column,
+  HeapPage,
+  IndexEntry,
+  Key,
+  PgDb,
+  Slot,
+  Snapshot,
+  Table,
+  Tuple,
+  Value,
+} from './types';
 
 /** Real pages are 8,192 bytes. These are small so that they fill up after a few rows. */
 export const PAGE_SIZE = 256;
@@ -63,27 +75,81 @@ export const freeSpace = (page: HeapPage) => upper(page) - lower(page);
 export const fits = (page: HeapPage, size: number) =>
   freeSpace(page) >= size + (page.slots.some((s) => s.kind === 'unused') ? 0 : SLOT_SIZE);
 
-/** Every statement is its own transaction here, so visibility only depends on aborts and xmax. */
-export const isVisible = (db: PgDb, s: Slot | undefined): s is Tuple =>
-  isTuple(s) && !db.aborted[s.xmin] && (!s.xmax || !!db.aborted[s.xmax]);
+/* ---------- transactions ---------- */
 
-/** Follow redirects and same-page updates from an index address to the version that can be seen. */
-export function followChain(db: PgDb, table: Table, page: number, slot: number) {
+export const isRunning = (db: PgDb, xid: number) =>
+  !!xid && Object.values(db.sessions).some((s) => s.xid === xid);
+
+/** What a new statement would see right now. */
+export const takeSnapshot = (db: PgDb, own = 0): Snapshot => ({
+  own,
+  next: db.nextXid,
+  running: Object.values(db.sessions).flatMap((s) => (s.xid && s.xid !== own ? [s.xid] : [])),
+});
+
+/** What a session sees at this moment. */
+export function viewOf(db: PgDb, name: string): Snapshot {
+  const s = db.sessions[name];
+  return s?.snapshot && (s.waiting || s.level === 'repeatable read')
+    ? { ...s.snapshot, own: s.xid }
+    : takeSnapshot(db, s?.xid);
+}
+
+/** Without a snapshot, everything counts that is not running or failed at this moment. */
+export function isVisible(db: PgDb, s: Slot | undefined, snapshot?: Snapshot): s is Tuple {
+  const counts = (xid: number) =>
+    snapshot
+      ? xid === snapshot.own || (xid < snapshot.next && !snapshot.running.includes(xid) && !db.aborted[xid])
+      : !db.aborted[xid] && !isRunning(db, xid);
+  return isTuple(s) && counts(s.xmin) && !(s.xmax && counts(s.xmax));
+}
+
+/** The oldest transaction that anyone might still see as unfinished. VACUUM has to keep what ended after it. */
+export const horizon = (db: PgDb) =>
+  Math.min(
+    db.nextXid,
+    ...Object.values(db.sessions).flatMap((s) => [
+      s.xid || Infinity,
+      ...(s.snapshot ? [s.snapshot.next, ...s.snapshot.running] : []),
+    ]),
+  );
+
+/** Nobody can see this version now or later. */
+export const isRemovable = (db: PgDb, s: Slot | undefined, oldest = horizon(db)): boolean =>
+  isTuple(s) &&
+  (!!db.aborted[s.xmin] || (s.xmax > 0 && !db.aborted[s.xmax] && !isRunning(db, s.xmax) && s.xmax < oldest));
+
+/** All versions that an index address leads to, oldest first, with the addresses on the way. */
+export function chainOf(db: PgDb, table: Table, page: number, slot: number) {
   const hops: Address[] = [[page, slot]];
-  let item: Slot | undefined = table.heap[page]?.slots[slot - 1];
+  const slots = table.heap[page]?.slots ?? [];
+  let item: Slot | undefined = slots[slot - 1];
   if (item?.kind === 'redirect') {
     slot = item.to;
     hops.push([page, slot]);
-    item = table.heap[page].slots[slot - 1];
+    item = slots[slot - 1];
   }
-  while (isTuple(item) && item.hotUpdated) {
-    const { ctid }: Tuple = item;
-    if (isVisible(db, item)) break;
-    [page, slot] = ctid;
-    hops.push([page, slot]);
-    item = table.heap[page].slots[slot - 1];
+  const versions: { slot: number; tuple: Tuple }[] = [];
+  while (isTuple(item)) {
+    versions.push({ slot, tuple: item });
+    // If the update failed, this is still the newest version.
+    if (!item.hotUpdated || db.aborted[item.xmax]) break;
+    const next: Slot | undefined = slots[item.ctid[1] - 1];
+    // The slot may have been reused since: then the numbers do not match.
+    if (!isTuple(next) || next.xmin !== item.xmax) break;
+    slot = item.ctid[1];
+    item = next;
   }
-  return { hops, page, slot, tuple: isVisible(db, item) ? item : null };
+  return { hops, versions };
+}
+
+/** Follow redirects and same-page updates from an index address to the version that can be seen. */
+export function followChain(db: PgDb, table: Table, page: number, slot: number, snapshot?: Snapshot) {
+  const { hops, versions } = chainOf(db, table, page, slot);
+  const seen = versions.findIndex((v) => isVisible(db, v.tuple, snapshot));
+  const walked = versions.slice(0, seen < 0 ? versions.length : seen + 1);
+  hops.push(...walked.slice(1).map((v): Address => [page, v.slot]));
+  return { hops, page, slot: hops.at(-1)![1], tuple: seen < 0 ? null : versions[seen].tuple };
 }
 
 export const liveRows = (db: PgDb, table: Table): Value[][] =>
